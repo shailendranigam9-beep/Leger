@@ -1,0 +1,6 @@
+{
+  "name": "Ledgerly",
+  "description": "Billing, inventory management, and quick register calculator for small businesses.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

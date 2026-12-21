@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">Ledgerly</string>
+    <string name="tagline">Billing, stock &amp; quick register in one place</string>
+    <string name="sign_in_with_google">Continue with Google</string>
+    <string name="sign_in_subtitle">Sign in to keep your inventory, invoices, and business settings safely synced across devices.</string>
+    <string name="sign_out">Sign out</string>
+    <string name="nav_overview">Overview</string>
+    <string name="nav_inventory">Inventory</string>
+    <string name="nav_billing">Billing</string>
+    <string name="nav_calculator">Calculator</string>
+    <string name="settings_title">Business settings</string>
+    <string name="save_changes">Save changes</string>
+    <string name="cancel">Cancel</string>
+    <string name="delete">Delete</string>
+    <string name="send_to_bill">Send to bill</string>
+    <string name="empty_inventory_title">Your stockroom is empty</string>
+    <string name="empty_inventory_desc">Add products to track quantities, profit margins, and bill faster.</string>
+    <string name="empty_bills_title">No invoices yet</string>
+    <string name="empty_bills_desc">Create a bill from your inventory or send a total straight from the calculator.</string>
+    <string name="cd_brand_hero">Retail counter with inventory boxes, invoice tablet, and calculator</string>
+    <string name="cd_empty_illustration">Open parcel box illustration</string>
+    <string name="cd_settings">Open business settings</string>
+    <string name="cd_decrease_qty">Decrease quantity</string>
+    <string name="cd_increase_qty">Increase quantity</string>
+    <string name="cd_delete_item">Delete item</string>
+    <string name="cd_edit_item">Edit item</string>
+    <string name="cd_share_bill">Share receipt</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_clear_search">Clear search</string>
+    <string name="cd_backspace">Backspace</string>
+</resources>

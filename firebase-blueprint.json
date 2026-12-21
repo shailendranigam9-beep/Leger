@@ -1,0 +1,76 @@
+{
+  "entities": {
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "A tracked product or service SKU in a user's retail inventory.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Display name of the product (1-120 chars)." },
+        "sku": { "type": "string", "description": "Optional SKU or barcode code (0-40 chars)." },
+        "category": { "type": "string", "description": "Category label (1-50 chars)." },
+        "unitPrice": { "type": "number", "description": "Selling price per unit (>= 0)." },
+        "costPrice": { "type": "number", "description": "Cost price per unit (>= 0)." },
+        "quantity": { "type": "integer", "description": "Current units in stock (>= 0)." },
+        "lowStockThreshold": { "type": "integer", "description": "Low stock alert threshold (>= 0)." },
+        "unit": { "type": "string", "description": "Unit of measure such as pcs, kg, box (1-20 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "name", "category", "unitPrice", "costPrice", "quantity", "lowStockThreshold", "unit", "createdAt", "updatedAt"]
+    },
+    "Bill": {
+      "title": "Bill",
+      "description": "A customer invoice or sales bill containing bounded line items and calculated totals.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "invoiceNumber": { "type": "string", "description": "Formatted invoice identifier (1-40 chars)." },
+        "customerName": { "type": "string", "description": "Customer name or Walk-in Customer (1-100 chars)." },
+        "customerPhone": { "type": "string", "description": "Optional customer phone number (0-30 chars)." },
+        "status": { "type": "string", "enum": ["DRAFT", "PENDING", "PAID"], "description": "Lifecycle status of the invoice." },
+        "items": { "type": "array", "description": "Bounded list (<= 50) of line item maps with itemId, name, quantity, unitPrice." },
+        "subtotal": { "type": "number", "description": "Sum of line item totals (>= 0)." },
+        "discountPercent": { "type": "number", "description": "Discount percentage applied (0-100)." },
+        "discountAmount": { "type": "number", "description": "Calculated discount amount (>= 0)." },
+        "taxPercent": { "type": "number", "description": "Tax percentage applied (0-100)." },
+        "taxAmount": { "type": "number", "description": "Calculated tax amount (>= 0)." },
+        "total": { "type": "number", "description": "Final grand total payable (>= 0)." },
+        "notes": { "type": "string", "description": "Optional invoice note or payment terms (0-300 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "invoiceNumber", "customerName", "status", "items", "subtotal", "discountPercent", "discountAmount", "taxPercent", "taxAmount", "total", "createdAt", "updatedAt"]
+    },
+    "BusinessSettings": {
+      "title": "BusinessSettings",
+      "description": "User's business identity and billing defaults.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "businessName": { "type": "string", "description": "Displayed store or business name (1-100 chars)." },
+        "currencySymbol": { "type": "string", "description": "Currency symbol such as $, €, £, ₹ (1-5 chars)." },
+        "defaultTaxRate": { "type": "number", "description": "Default tax percentage (0-100)." },
+        "invoicePrefix": { "type": "string", "description": "Prefix for generated invoice numbers (1-12 chars)." },
+        "nextInvoiceSeq": { "type": "integer", "description": "Monotonically increasing invoice sequence number (>= 1)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "businessName", "currencySymbol", "defaultTaxRate", "invoicePrefix", "nextInvoiceSeq", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/inventory/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Owner-isolated inventory items."
+    },
+    "/users/{userId}/bills/{billId}": {
+      "schema": { "$ref": "#/entities/Bill" },
+      "description": "Owner-isolated customer bills and invoices."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/BusinessSettings" },
+      "description": "Owner-isolated business profile and billing defaults."
+    }
+  }
+}

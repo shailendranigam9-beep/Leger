@@ -1,0 +1,140 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidInventoryItem(data, userId) {
+      return data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        (!('sku' in data) || (data.sku is string && data.sku.size() <= 40)) &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&
+        data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 100000000 &&
+        data.costPrice is number && data.costPrice >= 0 && data.costPrice <= 100000000 &&
+        data.quantity is int && data.quantity >= 0 && data.quantity <= 10000000 &&
+        data.lowStockThreshold is int && data.lowStockThreshold >= 0 && data.lowStockThreshold <= 1000000 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidBill(data, userId) {
+      return data.userId == userId &&
+        data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 40 &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100 &&
+        (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 30)) &&
+        data.status in ['DRAFT', 'PENDING', 'PAID'] &&
+        data.items is list && data.items.size() <= 50 &&
+        (data.items.size() == 0 || data.items[0] is map) &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000 &&
+        data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 100 &&
+        data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 100000000 &&
+        data.taxPercent is number && data.taxPercent >= 0 && data.taxPercent <= 100 &&
+        data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000 &&
+        data.total is number && data.total >= 0 && data.total <= 100000000 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidBusinessSettings(data, userId) {
+      return data.userId == userId &&
+        data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 100 &&
+        data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 5 &&
+        data.defaultTaxRate is number && data.defaultTaxRate >= 0 && data.defaultTaxRate <= 100 &&
+        data.invoicePrefix is string && data.invoicePrefix.size() >= 1 && data.invoicePrefix.size() <= 12 &&
+        data.nextInvoiceSeq is int && data.nextInvoiceSeq >= 1 && data.nextInvoiceSeq <= 100000000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/inventory/{itemId} {
+      allow get: if isOwner(userId) && isValidId(itemId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(itemId) &&
+        incoming().keys().hasAll(['userId', 'name', 'category', 'unitPrice', 'costPrice', 'quantity', 'lowStockThreshold', 'unit', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'name', 'sku', 'category', 'unitPrice', 'costPrice', 'quantity', 'lowStockThreshold', 'unit', 'createdAt', 'updatedAt']) &&
+        isValidInventoryItem(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(itemId) &&
+        isValidInventoryItem(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sku', 'category', 'unitPrice', 'costPrice', 'quantity', 'lowStockThreshold', 'unit', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'updatedAt'])
+        );
+      allow delete: if isOwner(userId) && isValidId(itemId);
+    }
+
+    match /users/{userId}/bills/{billId} {
+      allow get: if isOwner(userId) && isValidId(billId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(billId) &&
+        incoming().keys().hasAll(['userId', 'invoiceNumber', 'customerName', 'status', 'items', 'subtotal', 'discountPercent', 'discountAmount', 'taxPercent', 'taxAmount', 'total', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'invoiceNumber', 'customerName', 'customerPhone', 'status', 'items', 'subtotal', 'discountPercent', 'discountAmount', 'taxPercent', 'taxAmount', 'total', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidBill(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(billId) &&
+        isValidBill(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Terminal state lock: PAID invoices only permit updating notes
+          (existing().status == 'PAID' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])) ||
+          // Mark DRAFT or PENDING invoice as PAID (or update status)
+          (existing().status in ['DRAFT', 'PENDING'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])) ||
+          // Edit DRAFT or PENDING invoice details
+          (existing().status in ['DRAFT', 'PENDING'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'status', 'items', 'subtotal', 'discountPercent', 'discountAmount', 'taxPercent', 'taxAmount', 'total', 'notes', 'updatedAt']))
+        );
+      allow delete: if isOwner(userId) && isValidId(billId);
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId) && isValidId(settingId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(settingId) &&
+        incoming().keys().hasAll(['userId', 'businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'createdAt', 'updatedAt']) &&
+        isValidBusinessSettings(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(settingId) &&
+        isValidBusinessSettings(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['nextInvoiceSeq', 'updatedAt'])
+        );
+      allow delete: if isOwner(userId) && isValidId(settingId);
+    }
+  }
+}
