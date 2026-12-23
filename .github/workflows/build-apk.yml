@@ -17,30 +17,35 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Accept Android SDK licenses and install required packages
         shell: bash
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
           echo "=== Available API 37 / 36 packages ==="
-          sdkmanager --list | grep -E "platforms;android-3[67]|build-tools;3[67]" | head -n 30 || true
-          sdkmanager "platform-tools"
-          if sdkmanager --list | grep -q "platforms;android-37.0"; then
-            sdkmanager "platforms;android-37.0"
-          elif sdkmanager --list | grep -q "platforms;android-37"; then
-            sdkmanager "platforms;android-37"
+          "$SDKMANAGER" --list | grep -E "platforms;android-3[67]|build-tools;3[67]" | head -n 40 || true
+          "$SDKMANAGER" "platform-tools"
+          PLATFORM_PKG="$("$SDKMANAGER" --list | awk '/platforms;android-37/{print $1}' | head -n 1)"
+          if [ -n "$PLATFORM_PKG" ]; then
+            echo "Installing $PLATFORM_PKG"
+            "$SDKMANAGER" "$PLATFORM_PKG"
           fi
-          if sdkmanager --list | grep -q "build-tools;37.0.0"; then
-            sdkmanager "build-tools;37.0.0"
-          elif sdkmanager --list | grep -q "build-tools;36.0.0"; then
-            sdkmanager "build-tools;36.0.0"
+          BT_PKG="$("$SDKMANAGER" --list | awk '/build-tools;37\./{print $1}' | sort -V | tail -n 1)"
+          if [ -z "$BT_PKG" ]; then
+            BT_PKG="$("$SDKMANAGER" --list | awk '/build-tools;36\./{print $1}' | sort -V | tail -n 1)"
+          fi
+          if [ -n "$BT_PKG" ]; then
+            echo "Installing $BT_PKG"
+            "$SDKMANAGER" "$BT_PKG"
           fi
 
       - name: Cache Gradle packages
