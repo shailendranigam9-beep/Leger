@@ -52,8 +52,10 @@ import com.example.data.BusinessSettings
 import com.example.data.InventoryItem
 import com.example.data.UiState
 import com.example.ui.AppDestination
+import com.example.ui.analytics.SalesAnalyticsCard
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
+import com.example.ui.components.LowStockAlertBanner
 import com.example.ui.components.MetricBentoCard
 import com.example.ui.components.StatusBadge
 import com.example.ui.theme.MonoFontFamily
@@ -71,6 +73,14 @@ fun OverviewScreen(
     onOpenCalculator: () -> Unit,
     onNavigate: (AppDestination) -> Unit,
     onQuickRestock: (InventoryItem, Long) -> Unit,
+    onDraftPurchaseOrders: (() -> Unit)? = null,
+    restockingItemIds: Set<String> = emptySet(),
+    dayBookSummary: DayBookSummary? = null,
+    isDayBookLoading: Boolean = false,
+    onOpenDayBook: () -> Unit = {},
+    demandSummary: DemandOverviewSummary? = null,
+    onOpenItemDemand: () -> Unit = {},
+    onQuickLogDemand: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currency = settings.currencySymbol
@@ -98,6 +108,19 @@ fun OverviewScreen(
         }
         if (billsState is UiState.Error) {
             item { ErrorBanner(message = billsState.message) }
+        }
+
+        // Real-time Low Stock Alert Notification Banner
+        if (alertItems.isNotEmpty()) {
+            item(key = "low_stock_alert_banner_item") {
+                LowStockAlertBanner(
+                    alertItems = alertItems,
+                    restockingItemIds = restockingItemIds,
+                    onQuickRestock = onQuickRestock,
+                    onOpenInventory = { onNavigate(AppDestination.INVENTORY) },
+                    onDraftPurchaseOrders = onDraftPurchaseOrders
+                )
+            }
         }
 
         // Hero Revenue Banner
@@ -242,6 +265,39 @@ fun OverviewScreen(
             }
         }
 
+        // Today's Cash Flow / Day Book Card
+        if (dayBookSummary != null) {
+            item(key = "overview_day_book_card_item") {
+                TodayCashFlowCard(
+                    summary = dayBookSummary,
+                    currencySymbol = currency,
+                    isLoading = isDayBookLoading,
+                    onClick = onOpenDayBook
+                )
+            }
+        }
+
+        // Item Demand Card
+        if (demandSummary != null) {
+            item(key = "overview_item_demand_card_item") {
+                ItemDemandOverviewCard(
+                    summary = demandSummary,
+                    onOpenDemand = onOpenItemDemand,
+                    onQuickLogDemand = onQuickLogDemand
+                )
+            }
+        }
+
+        // Daily Revenue Trends Chart
+        item {
+            SalesAnalyticsCard(
+                bills = bills,
+                currencySymbol = currency,
+                isLoading = billsState is UiState.Loading,
+                onCreateBill = onNewBill
+            )
+        }
+
         // Low Stock Alerts
         if (alertItems.isNotEmpty()) {
             item {
@@ -298,16 +354,25 @@ fun OverviewScreen(
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
+                        val isWatchlistRestocking = item.id in restockingItemIds
                         FilledTonalButton(
                             onClick = { onQuickRestock(item, 10L) },
+                            enabled = !isWatchlistRestocking,
                             shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             modifier = Modifier.height(48.dp)
                         ) {
-                            Text(
-                                text = "+10",
-                                style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily)
-                            )
+                            if (isWatchlistRestocking) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text(
+                                    text = "+10",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily)
+                                )
+                            }
                         }
                     }
                 }

@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +19,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +52,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BusinessSettings
+import com.example.ui.printing.ThermalPrinterPrefs
 import com.example.ui.theme.MonoFontFamily
 import com.example.util.formatPlainDecimal
 
@@ -58,9 +64,12 @@ fun SettingsBottomSheet(
     userEmail: String?,
     isBusy: Boolean,
     onDismiss: () -> Unit,
-    onSave: (businessName: String, currency: String, taxRate: Double, prefix: String) -> Unit,
+    onOpenPrinterSetup: () -> Unit,
+    onSave: (businessName: String, currency: String, taxRate: Double, prefix: String, upiId: String) -> Unit,
     onSignOut: () -> Unit
 ) {
+    val context = LocalContext.current
+    val printerPrefs = remember(context) { ThermalPrinterPrefs.load(context) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var businessName by remember(settings.businessName) { mutableStateOf(settings.businessName) }
     var currencySymbol by remember(settings.currencySymbol) { mutableStateOf(settings.currencySymbol) }
@@ -68,6 +77,7 @@ fun SettingsBottomSheet(
         mutableStateOf(formatPlainDecimal(settings.defaultTaxRate))
     }
     var invoicePrefix by remember(settings.invoicePrefix) { mutableStateOf(settings.invoicePrefix) }
+    var upiId by remember(settings.upiId) { mutableStateOf(settings.upiId) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     val currencies = listOf("$", "€", "£", "₹", "¥")
@@ -202,6 +212,28 @@ fun SettingsBottomSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            OutlinedTextField(
+                value = upiId,
+                onValueChange = {
+                    upiId = it.take(100)
+                    errorText = null
+                },
+                label = { Text(stringResource(R.string.settings_upi_id_label)) },
+                placeholder = { Text(stringResource(R.string.settings_upi_id_placeholder)) },
+                supportingText = { Text(stringResource(R.string.settings_upi_id_helper)) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.AccountBalanceWallet,
+                        contentDescription = null
+                    )
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_upi_id_input")
+            )
+
             if (errorText != null) {
                 Text(
                     text = errorText ?: "",
@@ -222,7 +254,8 @@ fun SettingsBottomSheet(
                             businessName.trim(),
                             currencySymbol.ifBlank { "$" },
                             tax,
-                            invoicePrefix.ifBlank { "INV" }
+                            invoicePrefix.ifBlank { "INV" },
+                            upiId.trim()
                         )
                     }
                 },
@@ -234,6 +267,62 @@ fun SettingsBottomSheet(
                     .testTag("settings_save_button")
             ) {
                 Text(stringResource(R.string.save_changes))
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // Thermal Printer & Receipt Customization Entry Card
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenPrinterSetup)
+                    .testTag("settings_open_printer_setup")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Print,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_printer_card_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        val summary = if (printerPrefs.lastPrinterName.isNotBlank()) {
+                            "${printerPrefs.lastPrinterName} • ${printerPrefs.paperWidth.mm}mm"
+                        } else {
+                            stringResource(R.string.settings_printer_card_unconfigured)
+                        }
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

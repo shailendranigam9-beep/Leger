@@ -37,10 +37,102 @@
         "taxAmount": { "type": "number", "description": "Calculated tax amount (>= 0)." },
         "total": { "type": "number", "description": "Final grand total payable (>= 0)." },
         "notes": { "type": "string", "description": "Optional invoice note or payment terms (0-300 chars)." },
+        "amountPaid": { "type": "number", "description": "Optional amount paid immediately on creation (>= 0)." },
+        "creditAmount": { "type": "number", "description": "Optional amount posted to customer Khata store credit (>= 0)." },
+        "khataCustomerId": { "type": "string", "description": "Optional linked Khata customer account ID (0-128 chars)." },
+        "holdTag": { "type": "string", "description": "Optional short label for held/parked bills such as Table 2 or Red Shirt (0-40 chars)." },
+        "paymentMode": { "type": "string", "enum": ["CASH", "UPI", "CARD"], "description": "Optional payment mode recorded when payment is collected." },
+        "paidAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp recorded when a bill transitions to PAID." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (FieldValue.serverTimestamp())." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp (FieldValue.serverTimestamp())." }
       },
       "required": ["userId", "invoiceNumber", "customerName", "status", "items", "subtotal", "discountPercent", "discountAmount", "taxPercent", "taxAmount", "total", "createdAt", "updatedAt"]
+    },
+    "KhataAccount": {
+      "title": "KhataAccount",
+      "description": "A regular customer's store credit (Khata) account with running balance and lifetime totals.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "customerName": { "type": "string", "description": "Customer display name (1-100 chars)." },
+        "customerPhone": { "type": "string", "description": "Optional customer phone number (0-30 chars)." },
+        "normalizedKey": { "type": "string", "description": "Normalized lookup key (lowercase name or phone digits, 1-120 chars)." },
+        "currentBalance": { "type": "number", "description": "Current outstanding balance owed by customer (>= 0)." },
+        "totalCreditGiven": { "type": "number", "description": "Cumulative store credit recorded (>= 0)." },
+        "totalRepaid": { "type": "number", "description": "Cumulative repayments and settlements recorded (>= 0)." },
+        "notes": { "type": "string", "description": "Optional customer notes (0-300 chars)." },
+        "lastActivityAt": { "type": "string", "format": "date-time", "description": "Timestamp of last credit or repayment." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
+      },
+      "required": ["userId", "customerName", "normalizedKey", "currentBalance", "totalCreditGiven", "totalRepaid", "lastActivityAt", "createdAt", "updatedAt"]
+    },
+    "KhataEntry": {
+      "title": "KhataEntry",
+      "description": "Immutable append-only ledger transaction inside a customer's Khata account.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Denormalized owner Firebase Auth UID." },
+        "customerId": { "type": "string", "description": "Parent Khata customer account ID." },
+        "type": { "type": "string", "enum": ["CREDIT", "PAYMENT", "SETTLEMENT"], "description": "Ledger transaction type." },
+        "amount": { "type": "number", "description": "Transaction amount (> 0)." },
+        "balanceAfter": { "type": "number", "description": "Running balance after this entry (>= 0)." },
+        "billId": { "type": "string", "description": "Optional linked invoice document ID (0-128 chars)." },
+        "invoiceNumber": { "type": "string", "description": "Optional linked invoice number (0-40 chars)." },
+        "note": { "type": "string", "description": "Optional entry description (0-200 chars)." },
+        "paymentMode": { "type": "string", "enum": ["CASH", "UPI", "CARD"], "description": "Optional payment mode for repayment/settlement entries." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp." }
+      },
+      "required": ["userId", "customerId", "type", "amount", "balanceAfter", "createdAt"]
+    },
+    "Purchase": {
+      "title": "Purchase",
+      "description": "A supplier purchase bill that records incoming stock, unit costs, and payment tracking.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "supplierName": { "type": "string", "description": "Supplier or wholesaler name (1-100 chars)." },
+        "supplierPhone": { "type": "string", "description": "Optional supplier phone number (0-30 chars)." },
+        "invoiceNumber": { "type": "string", "description": "Optional supplier invoice/bill number (0-40 chars)." },
+        "paymentStatus": { "type": "string", "enum": ["PAID", "PARTIAL", "UNPAID"], "description": "Supplier bill payment state." },
+        "items": { "type": "array", "description": "Bounded list (<= 50) of line item maps with itemId, name, quantity, unitCost." },
+        "subtotal": { "type": "number", "description": "Sum of line item totals (>= 0)." },
+        "taxPercent": { "type": "number", "description": "Tax percentage applied (0-100)." },
+        "taxAmount": { "type": "number", "description": "Calculated tax amount (>= 0)." },
+        "total": { "type": "number", "description": "Final purchase bill total (>= 0)." },
+        "amountPaid": { "type": "number", "description": "Cumulative amount paid to supplier (>= 0)." },
+        "balanceDue": { "type": "number", "description": "Remaining balance payable to supplier (>= 0)." },
+        "notes": { "type": "string", "description": "Optional purchase note (0-300 chars)." },
+        "paymentMode": { "type": "string", "enum": ["CASH", "UPI", "CARD"], "description": "Optional payment mode used for supplier payments." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
+      },
+      "required": ["userId", "supplierName", "paymentStatus", "items", "subtotal", "taxPercent", "taxAmount", "total", "amountPaid", "balanceDue", "createdAt", "updatedAt"]
+    },
+    "PurchaseReturn": {
+      "title": "PurchaseReturn",
+      "description": "A supplier purchase return / debit note that deducts returned stock and tracks credit settlement status.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "returnNumber": { "type": "string", "description": "Optional debit note reference number (0-40 chars)." },
+        "linkedPurchaseId": { "type": "string", "description": "Optional linked purchase document ID (0-128 chars)." },
+        "linkedInvoiceNumber": { "type": "string", "description": "Optional original supplier invoice number (0-40 chars)." },
+        "supplierName": { "type": "string", "description": "Supplier name (1-100 chars)." },
+        "supplierPhone": { "type": "string", "description": "Optional supplier phone number (0-30 chars)." },
+        "reason": { "type": "string", "enum": ["DAMAGED", "EXPIRED", "UNSOLD", "WRONG_ITEM", "OTHER"], "description": "Primary reason for returning stock." },
+        "settlementStatus": { "type": "string", "enum": ["PENDING_CREDIT", "ADJUSTED", "REFUNDED"], "description": "Current debit note settlement status." },
+        "items": { "type": "array", "description": "Bounded list (1-50) of returned line item maps with itemId, name, quantity, unitCost." },
+        "subtotal": { "type": "number", "description": "Sum of returned line item totals (>= 0)." },
+        "taxPercent": { "type": "number", "description": "Tax percentage applied (0-100)." },
+        "taxAmount": { "type": "number", "description": "Calculated tax amount (>= 0)." },
+        "total": { "type": "number", "description": "Final debit note credit value (>= 0)." },
+        "notes": { "type": "string", "description": "Optional return note (0-300 chars)." },
+        "paymentMode": { "type": "string", "enum": ["CASH", "UPI", "CARD"], "description": "Optional payment mode used when a return is refunded." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
+      },
+      "required": ["userId", "supplierName", "reason", "settlementStatus", "items", "subtotal", "taxPercent", "taxAmount", "total", "createdAt", "updatedAt"]
     },
     "BusinessSettings": {
       "title": "BusinessSettings",
@@ -53,10 +145,90 @@
         "defaultTaxRate": { "type": "number", "description": "Default tax percentage (0-100)." },
         "invoicePrefix": { "type": "string", "description": "Prefix for generated invoice numbers (1-12 chars)." },
         "nextInvoiceSeq": { "type": "integer", "description": "Monotonically increasing invoice sequence number (>= 1)." },
+        "upiId": { "type": "string", "description": "Optional merchant UPI ID for payment reminders (0-100 chars)." },
+        "receiptPhone": { "type": "string", "description": "Optional store contact phone printed on thermal receipts (0-30 chars)." },
+        "receiptAddress": { "type": "string", "description": "Optional store address printed on thermal receipts (0-160 chars)." },
+        "receiptGstin": { "type": "string", "description": "Optional GSTIN or tax ID printed on thermal receipts (0-30 chars)." },
+        "receiptHeaderNote": { "type": "string", "description": "Optional custom header note printed below store info on receipts (0-200 chars)." },
+        "receiptFooterNote": { "type": "string", "description": "Optional custom footer note printed at the bottom of receipts (0-200 chars)." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (FieldValue.serverTimestamp())." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp (FieldValue.serverTimestamp())." }
       },
       "required": ["userId", "businessName", "currencySymbol", "defaultTaxRate", "invoicePrefix", "nextInvoiceSeq", "createdAt", "updatedAt"]
+    },
+    "VoiceShortcut": {
+      "title": "VoiceShortcut",
+      "description": "A user-defined voice-to-text quick billing shortcut chip synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "label": { "type": "string", "description": "Short chip label shown on Calculator and Billing screens (1-28 chars)." },
+        "promptText": { "type": "string", "description": "Optional prefix items or dictation instruction merged with speech (0-200 chars)." },
+        "defaultStatus": { "type": "string", "enum": ["DRAFT", "PENDING", "PAID"], "description": "Default bill status hint when not explicitly spoken." },
+        "languageTag": { "type": "string", "description": "Optional BCP-47 speech recognition locale tag such as en-IN, hi-IN, en-US (0-16 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "label", "defaultStatus", "createdAt", "updatedAt"]
+    },
+    "PurchaseOrder": {
+      "title": "PurchaseOrder",
+      "description": "An automated or drafted supplier purchase order generated from low-stock items.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "poNumber": { "type": "string", "description": "Optional sequential Purchase Order reference (0-40 chars)." },
+        "supplierName": { "type": "string", "description": "Supplier or wholesaler name (1-100 chars)." },
+        "supplierPhone": { "type": "string", "description": "Optional supplier phone number (0-30 chars)." },
+        "status": { "type": "string", "enum": ["DRAFT", "SENT", "RECEIVED"], "description": "Purchase order lifecycle status." },
+        "items": { "type": "array", "description": "Bounded list (1-50) of line item maps with itemId, name, quantity, unitCost." },
+        "subtotal": { "type": "number", "description": "Sum of line item totals (>= 0)." },
+        "taxPercent": { "type": "number", "description": "Tax percentage applied (0-100)." },
+        "taxAmount": { "type": "number", "description": "Calculated tax amount (>= 0)." },
+        "total": { "type": "number", "description": "Estimated grand total (>= 0)." },
+        "linkedPurchaseId": { "type": "string", "description": "Optional linked Purchase bill ID created on receive (0-128 chars)." },
+        "notes": { "type": "string", "description": "Optional order note (0-300 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "supplierName", "status", "items", "subtotal", "taxPercent", "taxAmount", "total", "createdAt", "updatedAt"]
+    },
+    "CashEntry": {
+      "title": "CashEntry",
+      "description": "Manual cloud-synced Day Book cash in, cash out, or operating expense entry.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "direction": { "type": "string", "enum": ["IN", "OUT"], "description": "Cash movement direction." },
+        "category": { "type": "string", "enum": ["SALES_EXTRA", "OWNER_CAPITAL", "EXPENSE", "RENT", "UTILITIES", "SALARY", "TRANSPORT", "TEA_SNACKS", "WITHDRAWAL", "BANK_DEPOSIT", "OTHER"], "description": "Entry category." },
+        "title": { "type": "string", "description": "Short entry label (1-80 chars)." },
+        "amount": { "type": "number", "description": "Positive transaction amount (> 0)." },
+        "paymentMode": { "type": "string", "enum": ["CASH", "UPI", "CARD"], "description": "Payment mode used for this cash entry." },
+        "entryDateKey": { "type": "string", "description": "Local calendar day key in YYYY-MM-DD format." },
+        "notes": { "type": "string", "description": "Optional entry note (0-240 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
+      },
+      "required": ["userId", "direction", "category", "title", "amount", "paymentMode", "entryDateKey", "createdAt", "updatedAt"]
+    },
+    "ItemDemand": {
+      "title": "ItemDemand",
+      "description": "Cloud-synced customer demand or out-of-stock waitlist request for an inventory SKU or requested new item.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "itemId": { "type": "string", "description": "Optional linked inventory item document ID (0-128 chars)." },
+        "itemName": { "type": "string", "description": "Requested product name (1-120 chars)." },
+        "requestedQty": { "type": "integer", "description": "Requested quantity (>= 1)." },
+        "customerName": { "type": "string", "description": "Optional waiting customer name (0-100 chars)." },
+        "customerPhone": { "type": "string", "description": "Optional customer phone for WhatsApp notify (0-30 chars)." },
+        "priority": { "type": "string", "enum": ["NORMAL", "HIGH"], "description": "Demand urgency." },
+        "status": { "type": "string", "enum": ["WAITING", "ORDERED", "READY", "NOTIFIED", "FULFILLED"], "description": "Request fulfillment lifecycle status." },
+        "notes": { "type": "string", "description": "Optional note such as brand preference or deadline (0-240 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update server timestamp." }
+      },
+      "required": ["userId", "itemName", "requestedQty", "priority", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -68,9 +240,41 @@
       "schema": { "$ref": "#/entities/Bill" },
       "description": "Owner-isolated customer bills and invoices."
     },
+    "/users/{userId}/khata/{customerId}": {
+      "schema": { "$ref": "#/entities/KhataAccount" },
+      "description": "Owner-isolated customer Khata store credit accounts."
+    },
+    "/users/{userId}/khata/{customerId}/entries/{entryId}": {
+      "schema": { "$ref": "#/entities/KhataEntry" },
+      "description": "Append-only ledger entries per Khata customer account."
+    },
+    "/users/{userId}/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/Purchase" },
+      "description": "Owner-isolated supplier purchase bills and payment status."
+    },
+    "/users/{userId}/purchaseReturns/{returnId}": {
+      "schema": { "$ref": "#/entities/PurchaseReturn" },
+      "description": "Owner-isolated supplier purchase returns and debit notes."
+    },
     "/users/{userId}/settings/{settingId}": {
       "schema": { "$ref": "#/entities/BusinessSettings" },
       "description": "Owner-isolated business profile and billing defaults."
+    },
+    "/users/{userId}/voiceShortcuts/{shortcutId}": {
+      "schema": { "$ref": "#/entities/VoiceShortcut" },
+      "description": "Owner-isolated custom voice-to-text quick billing shortcut chips."
+    },
+    "/users/{userId}/purchaseOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/PurchaseOrder" },
+      "description": "Owner-isolated automated and drafted supplier purchase orders."
+    },
+    "/users/{userId}/cashEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/CashEntry" },
+      "description": "Owner-isolated manual Day Book cash in, cash out, and expense entries."
+    },
+    "/users/{userId}/itemDemands/{demandId}": {
+      "schema": { "$ref": "#/entities/ItemDemand" },
+      "description": "Owner-isolated customer item demand and out-of-stock waitlist requests."
     }
   }
 }

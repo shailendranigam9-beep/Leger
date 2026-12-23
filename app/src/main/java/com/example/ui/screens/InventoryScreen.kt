@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -40,6 +41,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,6 +67,15 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.BusinessSettings
 import com.example.data.InventoryItem
+import com.example.data.NewPurchaseOrderInput
+import com.example.data.Purchase
+import com.example.data.PurchaseLineItem
+import com.example.data.PurchaseOrder
+import com.example.data.PurchaseOrderStatus
+import com.example.data.PurchasePaymentStatus
+import com.example.data.PurchaseReturn
+import com.example.data.PurchaseReturnReason
+import com.example.data.ReturnSettlementStatus
 import com.example.data.UiState
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
@@ -73,15 +86,40 @@ import com.example.util.formatCurrency
 import com.example.util.formatPlainDecimal
 import java.util.Locale
 
+import com.example.ai.DemandForecastState
+import com.example.data.Bill
+import com.example.data.DemandPriority
+import com.example.data.DemandStatus
+import com.example.data.ItemDemandRequest
+import com.example.data.KhataAccount
+
+private enum class InventorySubTab {
+    STOCK,
+    PURCHASES,
+    DEMAND
+}
+
 @Composable
 fun InventoryScreen(
     inventoryState: UiState<List<InventoryItem>>,
+    purchasesState: UiState<List<Purchase>> = UiState.Loading,
+    purchaseReturnsState: UiState<List<PurchaseReturn>> = UiState.Success(emptyList()),
+    purchaseOrdersState: UiState<List<PurchaseOrder>> = UiState.Success(emptyList()),
     settings: BusinessSettings,
     isBusy: Boolean,
     openEditorTrigger: Boolean,
     prefilledPrice: Double?,
     onEditorTriggerConsumed: () -> Unit,
     onPrefilledPriceConsumed: () -> Unit,
+    prefilledSku: String? = null,
+    itemToEditTrigger: InventoryItem? = null,
+    onPrefilledSkuConsumed: () -> Unit = {},
+    onItemToEditConsumed: () -> Unit = {},
+    openAutoPoTrigger: Boolean = false,
+    onAutoPoTriggerConsumed: () -> Unit = {},
+    requestedSubTab: com.example.ui.InventoryTabTarget? = null,
+    onRequestedSubTabConsumed: () -> Unit = {},
+    onOpenScanner: () -> Unit = {},
     onSaveItem: (
         existingId: String?,
         name: String,
@@ -96,25 +134,142 @@ fun InventoryScreen(
     ) -> Unit,
     onAdjustStock: (InventoryItem, Long) -> Unit,
     onDeleteItem: (String, () -> Unit) -> Unit,
+    onCreatePurchase: (
+        supplierName: String,
+        supplierPhone: String,
+        invoiceNumber: String,
+        paymentStatus: PurchasePaymentStatus,
+        amountPaidNow: Double,
+        items: List<PurchaseLineItem>,
+        taxPercent: Double,
+        notes: String,
+        paymentMode: com.example.data.PaymentMode,
+        onSuccess: () -> Unit
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onRecordPurchasePayment: (Purchase, Double, com.example.data.PaymentMode, () -> Unit) -> Unit = { _, _, _, _ -> },
+    onUpdatePurchaseNotes: (String, String, () -> Unit) -> Unit = { _, _, _ -> },
+    onDeletePurchase: (String, () -> Unit) -> Unit = { _, _ -> },
+    onCreatePurchaseReturn: (
+        returnNumber: String,
+        linkedPurchaseId: String,
+        linkedInvoiceNumber: String,
+        supplierName: String,
+        supplierPhone: String,
+        reason: PurchaseReturnReason,
+        settlementStatus: ReturnSettlementStatus,
+        items: List<PurchaseLineItem>,
+        taxPercent: Double,
+        notes: String,
+        onSuccess: () -> Unit
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
+    onUpdatePurchaseReturnStatus: (String, ReturnSettlementStatus, () -> Unit) -> Unit = { _, _, _ -> },
+    onUpdatePurchaseReturnNotes: (String, String, () -> Unit) -> Unit = { _, _, _ -> },
+    onDeletePurchaseReturn: (String, () -> Unit) -> Unit = { _, _ -> },
+    onCreatePurchaseOrders: (List<NewPurchaseOrderInput>, () -> Unit) -> Unit = { _, _ -> },
+    onUpdatePurchaseOrderStatus: (String, PurchaseOrderStatus, () -> Unit) -> Unit = { _, _, _ -> },
+    onUpdatePurchaseOrderNotes: (String, String, () -> Unit) -> Unit = { _, _, _ -> },
+    onDeletePurchaseOrder: (String, () -> Unit) -> Unit = { _, _ -> },
+    onConvertPurchaseOrder: (
+        order: PurchaseOrder,
+        invoiceNumber: String,
+        paymentStatus: PurchasePaymentStatus,
+        amountPaidNow: Double,
+        taxPercent: Double,
+        notes: String,
+        onSuccess: () -> Unit
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    bills: List<Bill> = emptyList(),
+    khataAccounts: List<KhataAccount> = emptyList(),
+    itemDemandsState: UiState<List<ItemDemandRequest>> = UiState.Success(emptyList()),
+    demandForecastState: DemandForecastState = DemandForecastState.Idle,
+    openLogDemandTrigger: Boolean = false,
+    onLogDemandTriggerConsumed: () -> Unit = {},
+    onSaveDemand: (
+        existingId: String?,
+        itemId: String,
+        itemName: String,
+        requestedQty: Long,
+        customerName: String,
+        customerPhone: String,
+        priority: DemandPriority,
+        status: DemandStatus,
+        notes: String,
+        onSuccess: () -> Unit
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onUpdateDemandStatus: (String, DemandStatus, () -> Unit) -> Unit = { _, _, _ -> },
+    onDeleteDemand: (String, () -> Unit) -> Unit = { _, _ -> },
+    onQuickRestock: (InventoryItem, Long) -> Unit = { _, _ -> },
+    onGenerateAiForecast: (List<DemandMetric>, List<ItemDemandRequest>, Int) -> Unit = { _, _, _ -> },
+    onClearAiForecast: () -> Unit = {},
+    onNotice: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currency = settings.currencySymbol
     val items = (inventoryState as? UiState.Success)?.data ?: emptyList()
+    val purchases = (purchasesState as? UiState.Success)?.data ?: emptyList()
+    val purchaseReturns = (purchaseReturnsState as? UiState.Success)?.data ?: emptyList()
+    val purchaseOrders = (purchaseOrdersState as? UiState.Success)?.data ?: emptyList()
+    val itemDemands = (itemDemandsState as? UiState.Success)?.data ?: emptyList()
+    val openPurchaseCount = remember(purchases, purchaseReturns, purchaseOrders) {
+        purchases.count { it.isOpenPayable } +
+            purchaseReturns.count { it.isPendingCredit } +
+            purchaseOrders.count { it.isActiveOrder }
+    }
+    val activeDemandBadgeCount = remember(itemDemands, items) {
+        itemDemands.count { it.demandStatus != DemandStatus.FULFILLED && it.demandStatus != DemandStatus.NOTIFIED }
+    }
 
+    var activeSubTab by remember { mutableStateOf(InventorySubTab.STOCK) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf("All") }
     var showEditor by remember { mutableStateOf(false) }
     var editingItem by remember { mutableStateOf<InventoryItem?>(null) }
     var initialPriceOverride by remember { mutableStateOf<Double?>(null) }
+    var initialSkuOverride by remember { mutableStateOf<String?>(null) }
     var itemToDelete by remember { mutableStateOf<InventoryItem?>(null) }
 
-    LaunchedEffect(openEditorTrigger) {
+    LaunchedEffect(openEditorTrigger, itemToEditTrigger, prefilledSku) {
         if (openEditorTrigger) {
-            editingItem = null
-            initialPriceOverride = prefilledPrice
+            activeSubTab = InventorySubTab.STOCK
+            editingItem = itemToEditTrigger
+            initialPriceOverride = if (itemToEditTrigger == null) prefilledPrice else null
+            initialSkuOverride = if (itemToEditTrigger == null) prefilledSku else null
             showEditor = true
             onEditorTriggerConsumed()
             if (prefilledPrice != null) onPrefilledPriceConsumed()
+            if (prefilledSku != null) onPrefilledSkuConsumed()
+            if (itemToEditTrigger != null) onItemToEditConsumed()
+        }
+    }
+
+    LaunchedEffect(openAutoPoTrigger) {
+        if (openAutoPoTrigger) {
+            activeSubTab = InventorySubTab.PURCHASES
+        }
+    }
+
+    LaunchedEffect(requestedSubTab) {
+        when (requestedSubTab) {
+            com.example.ui.InventoryTabTarget.STOCK -> {
+                activeSubTab = InventorySubTab.STOCK
+                selectedFilter = "All"
+                onRequestedSubTabConsumed()
+            }
+            com.example.ui.InventoryTabTarget.LOW_STOCK -> {
+                activeSubTab = InventorySubTab.STOCK
+                selectedFilter = "Low Stock"
+                onRequestedSubTabConsumed()
+            }
+            com.example.ui.InventoryTabTarget.PURCHASES,
+            com.example.ui.InventoryTabTarget.RETURNS,
+            com.example.ui.InventoryTabTarget.ORDERS -> {
+                activeSubTab = InventorySubTab.PURCHASES
+            }
+            com.example.ui.InventoryTabTarget.DEMAND -> {
+                activeSubTab = InventorySubTab.DEMAND
+                onRequestedSubTabConsumed()
+            }
+            null -> Unit
         }
     }
 
@@ -143,9 +298,109 @@ fun InventoryScreen(
         }
     }
 
-    androidx.compose.foundation.layout.Box(modifier = modifier.fillMaxSize()) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Search & Filters
+    Column(modifier = modifier.fillMaxSize()) {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            SegmentedButton(
+                selected = activeSubTab == InventorySubTab.STOCK,
+                onClick = { activeSubTab = InventorySubTab.STOCK },
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
+                modifier = Modifier.testTag("inventory_tab_stock")
+            ) {
+                Text(stringResource(R.string.inventory_tab_stock), maxLines = 1)
+            }
+            SegmentedButton(
+                selected = activeSubTab == InventorySubTab.PURCHASES,
+                onClick = { activeSubTab = InventorySubTab.PURCHASES },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
+                modifier = Modifier.testTag("inventory_tab_purchases")
+            ) {
+                val label = if (openPurchaseCount > 0) {
+                    "${stringResource(R.string.inventory_tab_purchases)} ($openPurchaseCount)"
+                } else {
+                    stringResource(R.string.inventory_tab_purchases)
+                }
+                Text(label, maxLines = 1)
+            }
+            SegmentedButton(
+                selected = activeSubTab == InventorySubTab.DEMAND,
+                onClick = { activeSubTab = InventorySubTab.DEMAND },
+                shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
+                modifier = Modifier.testTag("inventory_tab_demand")
+            ) {
+                val label = if (activeDemandBadgeCount > 0) {
+                    "${stringResource(R.string.inventory_tab_demand)} ($activeDemandBadgeCount)"
+                } else {
+                    stringResource(R.string.inventory_tab_demand)
+                }
+                Text(label, maxLines = 1)
+            }
+        }
+
+        if (activeSubTab == InventorySubTab.DEMAND) {
+            DemandTabContent(
+                inventory = items,
+                bills = bills,
+                purchaseOrders = purchaseOrders,
+                khataAccounts = khataAccounts,
+                itemDemandsState = itemDemandsState,
+                demandForecastState = demandForecastState,
+                settings = settings,
+                isBusy = isBusy,
+                openLogDemandTrigger = openLogDemandTrigger,
+                onLogDemandTriggerConsumed = onLogDemandTriggerConsumed,
+                onSaveDemand = onSaveDemand,
+                onUpdateDemandStatus = onUpdateDemandStatus,
+                onDeleteDemand = onDeleteDemand,
+                onQuickRestock = onQuickRestock,
+                onDraftPurchaseOrders = onCreatePurchaseOrders,
+                onGenerateAiForecast = onGenerateAiForecast,
+                onClearAiForecast = onClearAiForecast,
+                onNotice = onNotice,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        } else if (activeSubTab == InventorySubTab.PURCHASES) {
+            PurchasesTabContent(
+                purchasesState = purchasesState,
+                purchaseReturnsState = purchaseReturnsState,
+                purchaseOrdersState = purchaseOrdersState,
+                inventory = items,
+                settings = settings,
+                isBusy = isBusy,
+                openAutoPoTrigger = openAutoPoTrigger,
+                onAutoPoTriggerConsumed = onAutoPoTriggerConsumed,
+                requestedSubTab = requestedSubTab,
+                onRequestedSubTabConsumed = onRequestedSubTabConsumed,
+                onCreatePurchase = onCreatePurchase,
+                onRecordPayment = onRecordPurchasePayment,
+                onUpdateNotes = onUpdatePurchaseNotes,
+                onDeletePurchase = onDeletePurchase,
+                onCreateReturn = onCreatePurchaseReturn,
+                onUpdateReturnStatus = onUpdatePurchaseReturnStatus,
+                onUpdateReturnNotes = onUpdatePurchaseReturnNotes,
+                onDeleteReturn = onDeletePurchaseReturn,
+                onCreatePurchaseOrders = onCreatePurchaseOrders,
+                onUpdatePurchaseOrderStatus = onUpdatePurchaseOrderStatus,
+                onUpdatePurchaseOrderNotes = onUpdatePurchaseOrderNotes,
+                onDeletePurchaseOrder = onDeletePurchaseOrder,
+                onConvertPurchaseOrder = onConvertPurchaseOrder,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        } else {
+            androidx.compose.foundation.layout.Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Search & Filters
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -158,11 +413,23 @@ fun InventoryScreen(
                     placeholder = { Text("Search name, SKU, or category") },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = stringResource(R.string.cd_clear_search)
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = onOpenScanner,
+                                modifier = Modifier.testTag("inventory_scan_button")
+                            ) {
                                 Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = stringResource(R.string.cd_clear_search)
+                                    Icons.Rounded.QrCodeScanner,
+                                    contentDescription = stringResource(R.string.cd_open_scanner),
+                                    tint = MaterialTheme.colorScheme.primary
                                 )
                             }
                         }
@@ -274,18 +541,22 @@ fun InventoryScreen(
         ) {
             Icon(Icons.Rounded.Add, contentDescription = "Add inventory item")
         }
+            }
+        }
     }
 
     if (showEditor) {
         InventoryEditorSheet(
             existingItem = editingItem,
             initialPrice = initialPriceOverride,
+            initialSku = initialSkuOverride,
             currency = currency,
             isBusy = isBusy,
             onDismiss = {
                 showEditor = false
                 editingItem = null
                 initialPriceOverride = null
+                initialSkuOverride = null
             },
             onSave = { name, sku, category, unitPrice, costPrice, qty, threshold, unit ->
                 onSaveItem(
@@ -295,6 +566,7 @@ fun InventoryScreen(
                     showEditor = false
                     editingItem = null
                     initialPriceOverride = null
+                    initialSkuOverride = null
                 }
             },
             onRequestDelete = editingItem?.let { item ->
@@ -460,6 +732,7 @@ private fun InventoryItemCard(
 private fun InventoryEditorSheet(
     existingItem: InventoryItem?,
     initialPrice: Double?,
+    initialSku: String? = null,
     currency: String,
     isBusy: Boolean,
     onDismiss: () -> Unit,
@@ -477,7 +750,7 @@ private fun InventoryEditorSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var name by remember { mutableStateOf(existingItem?.name ?: "") }
-    var sku by remember { mutableStateOf(existingItem?.sku ?: "") }
+    var sku by remember { mutableStateOf(existingItem?.sku ?: initialSku.orEmpty()) }
     var category by remember { mutableStateOf(existingItem?.category ?: "General") }
     var unitPrice by remember {
         mutableStateOf(

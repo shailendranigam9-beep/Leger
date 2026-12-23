@@ -56,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -95,6 +96,7 @@ fun VoiceBillingSheet(
     settings: BusinessSettings,
     parseState: VoiceParseState,
     isBusy: Boolean,
+    launchConfig: VoiceShortcutLaunch? = null,
     onParseTranscript: (String) -> Unit,
     onClearParse: () -> Unit,
     onOpenInEditor: (ParsedVoiceBill) -> Unit,
@@ -104,11 +106,18 @@ fun VoiceBillingSheet(
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val currency = settings.currencySymbol
+    val prefix = launchConfig?.promptPrefix.orEmpty()
 
-    var transcript by remember { mutableStateOf("") }
-    var selectedLang by remember { mutableStateOf(speechLangOptions.first()) }
+    var transcript by remember(launchConfig?.id) { mutableStateOf(prefix) }
+    var selectedLang by remember(launchConfig?.id) {
+        val matched = launchConfig?.languageTag?.let { tag ->
+            speechLangOptions.firstOrNull { it.tag == tag }
+        }
+        mutableStateOf(matched ?: speechLangOptions.first())
+    }
     var isListening by remember { mutableStateOf(false) }
     var micError by remember { mutableStateOf<String?>(null) }
+    var autoStartTriggered by remember(launchConfig?.id) { mutableStateOf(false) }
 
     val recognitionAvailable = remember(context) {
         SpeechRecognizer.isRecognitionAvailable(context)
@@ -153,9 +162,10 @@ fun VoiceBillingSheet(
                     ?.firstOrNull()
                     ?.trim()
                 if (!spoken.isNullOrEmpty()) {
-                    transcript = spoken
+                    val merged = mergeVoiceTranscript(prefix, spoken)
+                    transcript = merged
                     micError = null
-                    onParseTranscript(spoken)
+                    onParseTranscript(applyShortcutStatusHint(merged, launchConfig?.defaultStatus))
                 }
             }
 
@@ -165,7 +175,7 @@ fun VoiceBillingSheet(
                     ?.firstOrNull()
                     ?.trim()
                 if (!partial.isNullOrEmpty()) {
-                    transcript = partial
+                    transcript = mergeVoiceTranscript(prefix, partial)
                 }
             }
 
@@ -236,6 +246,21 @@ fun VoiceBillingSheet(
         }
     }
 
+    LaunchedEffect(launchConfig?.id, speechRecognizer) {
+        if (launchConfig?.autoStartMic == true && !autoStartTriggered) {
+            autoStartTriggered = true
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                startRecognition()
+            } else {
+                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
     val pulseTransition = rememberInfiniteTransition(label = "mic_pulse")
     val pulseScale by pulseTransition.animateFloat(
         initialValue = 1f,
@@ -283,6 +308,43 @@ fun VoiceBillingSheet(
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Rounded.Close, contentDescription = "Close voice billing")
+                }
+            }
+
+            if (launchConfig != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("voice_active_shortcut_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = launchConfig.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = launchConfig.hintText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -377,7 +439,9 @@ fun VoiceBillingSheet(
             )
 
             Button(
-                onClick = { onParseTranscript(transcript) },
+                onClick = {
+                    onParseTranscript(applyShortcutStatusHint(transcript, launchConfig?.defaultStatus))
+                },
                 enabled = transcript.isNotBlank() && parseState !is VoiceParseState.Parsing,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier

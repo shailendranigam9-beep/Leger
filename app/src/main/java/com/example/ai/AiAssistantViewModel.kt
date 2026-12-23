@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.Bill
 import com.example.data.BusinessSettings
 import com.example.data.InventoryItem
+import com.example.data.ItemDemandRequest
+import com.example.ui.screens.DemandMetric
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.content
 import kotlinx.coroutines.CancellationException
@@ -45,8 +47,16 @@ sealed interface VoiceParseState {
     data class Error(val message: String) : VoiceParseState
 }
 
+sealed interface DemandForecastState {
+    data object Idle : DemandForecastState
+    data object Loading : DemandForecastState
+    data class Success(val report: DemandForecastReport) : DemandForecastState
+    data class Error(val message: String) : DemandForecastState
+}
+
 class AiAssistantViewModel(
-    private val aiRepository: LedgerAiRepository = LedgerAiRepository()
+    private val aiRepository: LedgerAiRepository = LedgerAiRepository(),
+    private val demandForecastRepository: DemandForecastRepository = DemandForecastRepository()
 ) : ViewModel() {
 
     private var messageCounter = 0L
@@ -63,6 +73,9 @@ class AiAssistantViewModel(
 
     private val _voiceParseState = MutableStateFlow<VoiceParseState>(VoiceParseState.Idle)
     val voiceParseState: StateFlow<VoiceParseState> = _voiceParseState.asStateFlow()
+
+    private val _demandForecastState = MutableStateFlow<DemandForecastState>(DemandForecastState.Idle)
+    val demandForecastState: StateFlow<DemandForecastState> = _demandForecastState.asStateFlow()
 
     fun sendPrompt(
         question: String,
@@ -212,5 +225,48 @@ class AiAssistantViewModel(
 
     fun clearVoiceParse() {
         _voiceParseState.value = VoiceParseState.Idle
+    }
+
+    fun generateDemandForecast(
+        settings: BusinessSettings,
+        metrics: List<DemandMetric>,
+        waitingRequests: List<ItemDemandRequest>,
+        windowDays: Int
+    ) {
+        if (_demandForecastState.value is DemandForecastState.Loading) return
+        if (metrics.isEmpty() && waitingRequests.isEmpty()) {
+            _demandForecastState.value = DemandForecastState.Error(
+                "Add inventory items or customer requests before generating a forecast."
+            )
+            return
+        }
+        _demandForecastState.value = DemandForecastState.Loading
+        viewModelScope.launch {
+            try {
+                val report = demandForecastRepository.generateDemandForecast(
+                    settings = settings,
+                    metrics = metrics,
+                    waitingRequests = waitingRequests,
+                    windowDays = windowDays
+                )
+                _demandForecastState.value = DemandForecastState.Success(report)
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Demand forecast timed out after fallback", e)
+                _demandForecastState.value = DemandForecastState.Error(
+                    "Forecast timed out. Please try again."
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Demand forecast failed", e)
+                _demandForecastState.value = DemandForecastState.Error(
+                    e.localizedMessage ?: "Could not generate AI forecast. Check your connection and try again."
+                )
+            }
+        }
+    }
+
+    fun clearDemandForecast() {
+        _demandForecastState.value = DemandForecastState.Idle
     }
 }

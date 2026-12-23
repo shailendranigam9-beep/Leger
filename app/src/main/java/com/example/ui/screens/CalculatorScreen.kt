@@ -22,6 +22,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.AddShoppingCart
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Inventory2
@@ -61,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.BusinessSettings
+import com.example.data.VoiceShortcut
 import com.example.ui.CalcHistoryEntry
 import com.example.ui.CalculatorState
 import com.example.ui.theme.MonoFontFamily
@@ -83,7 +85,13 @@ fun CalculatorScreen(
     onRecallHistory: (CalcHistoryEntry) -> Unit,
     onClearHistory: () -> Unit,
     onSendToBill: (String, Double) -> Unit,
+    onSendToKhata: (String, Double) -> Unit = { _, _ -> },
     onUseInItem: (Double) -> Unit,
+    customVoiceShortcuts: List<VoiceShortcut> = emptyList(),
+    onLaunchVoiceShortcut: (VoiceShortcutLaunch) -> Unit = {},
+    onAddVoiceShortcut: () -> Unit = {},
+    onEditVoiceShortcut: (VoiceShortcut) -> Unit = {},
+    onManageVoiceShortcuts: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var mode by remember { mutableStateOf(CalcMode.STANDARD) }
@@ -118,10 +126,16 @@ fun CalculatorScreen(
                 CalcMode.STANDARD -> StandardCalculatorPane(
                     state = state,
                     currency = currency,
+                    customVoiceShortcuts = customVoiceShortcuts,
+                    onLaunchVoiceShortcut = onLaunchVoiceShortcut,
+                    onAddVoiceShortcut = onAddVoiceShortcut,
+                    onEditVoiceShortcut = onEditVoiceShortcut,
+                    onManageVoiceShortcuts = onManageVoiceShortcuts,
                     onKey = onKey,
                     onRecallHistory = onRecallHistory,
                     onClearHistory = onClearHistory,
-                    onSendToBill = onSendToBill
+                    onSendToBill = onSendToBill,
+                    onSendToKhata = onSendToKhata
                 )
                 CalcMode.TAX -> TaxCalculatorPane(
                     currency = currency,
@@ -144,10 +158,16 @@ fun CalculatorScreen(
 private fun StandardCalculatorPane(
     state: CalculatorState,
     currency: String,
+    customVoiceShortcuts: List<VoiceShortcut>,
+    onLaunchVoiceShortcut: (VoiceShortcutLaunch) -> Unit,
+    onAddVoiceShortcut: () -> Unit,
+    onEditVoiceShortcut: (VoiceShortcut) -> Unit,
+    onManageVoiceShortcuts: () -> Unit,
     onKey: (String) -> Unit,
     onRecallHistory: (CalcHistoryEntry) -> Unit,
     onClearHistory: () -> Unit,
-    onSendToBill: (String, Double) -> Unit
+    onSendToBill: (String, Double) -> Unit,
+    onSendToKhata: (String, Double) -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
     val currentNumeric = remember(state.expression, state.lastEvaluatedValue) {
@@ -156,8 +176,16 @@ private fun StandardCalculatorPane(
 
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        VoiceShortcutChipStrip(
+            customShortcuts = customVoiceShortcuts,
+            onLaunchShortcut = onLaunchVoiceShortcut,
+            onAddCustomShortcut = onAddVoiceShortcut,
+            onEditCustomShortcut = onEditVoiceShortcut,
+            onManageShortcuts = onManageVoiceShortcuts,
+            modifier = Modifier.testTag("calc_voice_shortcut_strip")
+        )
         // Tape / History strip
         if (state.history.isNotEmpty()) {
             Row(
@@ -220,27 +248,55 @@ private fun StandardCalculatorPane(
                     Text(
                         text = "REGISTER",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     if (currentNumeric != null && currentNumeric > 0.0) {
-                        FilledTonalButton(
-                            onClick = { onSendToBill("Calculated Item", currentNumeric) },
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("calc_send_to_bill_button")
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AddShoppingCart,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.send_to_bill),
-                                style = MaterialTheme.typography.labelMedium
-                            )
+                            OutlinedButton(
+                                onClick = { onSendToKhata("Calculated Item", currentNumeric) },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("calc_send_to_khata_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AccountBalanceWallet,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = stringResource(R.string.calc_send_to_khata),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = { onSendToBill("Calculated Item", currentNumeric) },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("calc_send_to_bill_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AddShoppingCart,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.send_to_bill),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                         }
                     }
                 }

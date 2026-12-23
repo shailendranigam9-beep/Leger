@@ -55,6 +55,80 @@ service cloud.firestore {
         data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000 &&
         data.total is number && data.total >= 0 && data.total <= 100000000 &&
         (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        (!('amountPaid' in data) || (data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= 100000000)) &&
+        (!('creditAmount' in data) || (data.creditAmount is number && data.creditAmount >= 0 && data.creditAmount <= 100000000)) &&
+        (!('khataCustomerId' in data) || (data.khataCustomerId is string && data.khataCustomerId.size() <= 128)) &&
+        (!('holdTag' in data) || (data.holdTag is string && data.holdTag.size() <= 40)) &&
+        (!('paymentMode' in data) || (data.paymentMode in ['CASH', 'UPI', 'CARD'])) &&
+        (!('paidAt' in data) || (data.paidAt is timestamp && data.paidAt <= request.time)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidKhataAccount(data, userId) {
+      return data.userId == userId &&
+        data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100 &&
+        (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 30)) &&
+        data.normalizedKey is string && data.normalizedKey.size() >= 1 && data.normalizedKey.size() <= 120 &&
+        data.currentBalance is number && data.currentBalance >= 0 && data.currentBalance <= 100000000 &&
+        data.totalCreditGiven is number && data.totalCreditGiven >= 0 && data.totalCreditGiven <= 100000000 &&
+        data.totalRepaid is number && data.totalRepaid >= 0 && data.totalRepaid <= 100000000 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        data.lastActivityAt is timestamp && data.lastActivityAt <= request.time &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidKhataEntry(data, userId, customerId) {
+      return data.userId == userId &&
+        data.customerId == customerId &&
+        data.type in ['CREDIT', 'PAYMENT', 'SETTLEMENT'] &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        data.balanceAfter is number && data.balanceAfter >= 0 && data.balanceAfter <= 100000000 &&
+        (!('billId' in data) || (data.billId is string && data.billId.size() <= 128)) &&
+        (!('invoiceNumber' in data) || (data.invoiceNumber is string && data.invoiceNumber.size() <= 40)) &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
+        (!('paymentMode' in data) || (data.paymentMode in ['CASH', 'UPI', 'CARD'])) &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidPurchase(data, userId) {
+      return data.userId == userId &&
+        data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 100 &&
+        (!('supplierPhone' in data) || (data.supplierPhone is string && data.supplierPhone.size() <= 30)) &&
+        (!('invoiceNumber' in data) || (data.invoiceNumber is string && data.invoiceNumber.size() <= 40)) &&
+        data.paymentStatus in ['PAID', 'PARTIAL', 'UNPAID'] &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 50 &&
+        data.items[0] is map &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000 &&
+        data.taxPercent is number && data.taxPercent >= 0 && data.taxPercent <= 100 &&
+        data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000 &&
+        data.total is number && data.total >= 0 && data.total <= 100000000 &&
+        data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= data.total + 0.01 &&
+        data.balanceDue is number && data.balanceDue >= 0 && data.balanceDue <= data.total + 0.01 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        (!('paymentMode' in data) || (data.paymentMode in ['CASH', 'UPI', 'CARD'])) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPurchaseReturn(data, userId) {
+      return data.userId == userId &&
+        (!('returnNumber' in data) || (data.returnNumber is string && data.returnNumber.size() <= 40)) &&
+        (!('linkedPurchaseId' in data) || (data.linkedPurchaseId is string && data.linkedPurchaseId.size() <= 128)) &&
+        (!('linkedInvoiceNumber' in data) || (data.linkedInvoiceNumber is string && data.linkedInvoiceNumber.size() <= 40)) &&
+        data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 100 &&
+        (!('supplierPhone' in data) || (data.supplierPhone is string && data.supplierPhone.size() <= 30)) &&
+        data.reason in ['DAMAGED', 'EXPIRED', 'UNSOLD', 'WRONG_ITEM', 'OTHER'] &&
+        data.settlementStatus in ['PENDING_CREDIT', 'ADJUSTED', 'REFUNDED'] &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 50 &&
+        data.items[0] is map &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000 &&
+        data.taxPercent is number && data.taxPercent >= 0 && data.taxPercent <= 100 &&
+        data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000 &&
+        data.total is number && data.total >= 0 && data.total <= 100000000 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        (!('paymentMode' in data) || (data.paymentMode in ['CASH', 'UPI', 'CARD'])) &&
         data.createdAt is timestamp && data.createdAt <= request.time &&
         data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -66,6 +140,67 @@ service cloud.firestore {
         data.defaultTaxRate is number && data.defaultTaxRate >= 0 && data.defaultTaxRate <= 100 &&
         data.invoicePrefix is string && data.invoicePrefix.size() >= 1 && data.invoicePrefix.size() <= 12 &&
         data.nextInvoiceSeq is int && data.nextInvoiceSeq >= 1 && data.nextInvoiceSeq <= 100000000 &&
+        (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 100)) &&
+        (!('receiptPhone' in data) || (data.receiptPhone is string && data.receiptPhone.size() <= 30)) &&
+        (!('receiptAddress' in data) || (data.receiptAddress is string && data.receiptAddress.size() <= 160)) &&
+        (!('receiptGstin' in data) || (data.receiptGstin is string && data.receiptGstin.size() <= 30)) &&
+        (!('receiptHeaderNote' in data) || (data.receiptHeaderNote is string && data.receiptHeaderNote.size() <= 200)) &&
+        (!('receiptFooterNote' in data) || (data.receiptFooterNote is string && data.receiptFooterNote.size() <= 200)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidVoiceShortcut(data, userId) {
+      return data.userId == userId &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 28 &&
+        (!('promptText' in data) || (data.promptText is string && data.promptText.size() <= 200)) &&
+        data.defaultStatus in ['DRAFT', 'PENDING', 'PAID'] &&
+        (!('languageTag' in data) || (data.languageTag is string && data.languageTag.size() <= 16)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPurchaseOrder(data, userId) {
+      return data.userId == userId &&
+        (!('poNumber' in data) || (data.poNumber is string && data.poNumber.size() <= 40)) &&
+        data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 100 &&
+        (!('supplierPhone' in data) || (data.supplierPhone is string && data.supplierPhone.size() <= 30)) &&
+        data.status in ['DRAFT', 'SENT', 'RECEIVED'] &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 50 &&
+        data.items[0] is map &&
+        data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000 &&
+        data.taxPercent is number && data.taxPercent >= 0 && data.taxPercent <= 100 &&
+        data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000 &&
+        data.total is number && data.total >= 0 && data.total <= 100000000 &&
+        (!('linkedPurchaseId' in data) || (data.linkedPurchaseId is string && data.linkedPurchaseId.size() <= 128)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCashEntry(data, userId) {
+      return data.userId == userId &&
+        data.direction in ['IN', 'OUT'] &&
+        data.category in ['SALES_EXTRA', 'OWNER_CAPITAL', 'EXPENSE', 'RENT', 'UTILITIES', 'SALARY', 'TRANSPORT', 'TEA_SNACKS', 'WITHDRAWAL', 'BANK_DEPOSIT', 'OTHER'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+        data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+        data.paymentMode in ['CASH', 'UPI', 'CARD'] &&
+        data.entryDateKey is string && data.entryDateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 240)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidItemDemand(data, userId) {
+      return data.userId == userId &&
+        (!('itemId' in data) || (data.itemId is string && data.itemId.size() <= 128)) &&
+        data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 120 &&
+        data.requestedQty is int && data.requestedQty >= 1 && data.requestedQty <= 1000000 &&
+        (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 100)) &&
+        (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 30)) &&
+        data.priority in ['NORMAL', 'HIGH'] &&
+        data.status in ['WAITING', 'ORDERED', 'READY', 'NOTIFIED', 'FULFILLED'] &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 240)) &&
         data.createdAt is timestamp && data.createdAt <= request.time &&
         data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -96,7 +231,7 @@ service cloud.firestore {
       allow create: if isOwner(userId) &&
         isValidId(billId) &&
         incoming().keys().hasAll(['userId', 'invoiceNumber', 'customerName', 'status', 'items', 'subtotal', 'discountPercent', 'discountAmount', 'taxPercent', 'taxAmount', 'total', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['userId', 'invoiceNumber', 'customerName', 'customerPhone', 'status', 'items', 'subtotal', 'discountPercent', 'discountAmount', 'taxPercent', 'taxAmount', 'total', 'notes', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'invoiceNumber', 'customerName', 'customerPhone', 'status', 'items', 'subtotal', 'discountPercent', 'discountAmount', 'taxPercent', 'taxAmount', 'total', 'notes', 'amountPaid', 'creditAmount', 'khataCustomerId', 'holdTag', 'paymentMode', 'paidAt', 'createdAt', 'updatedAt']) &&
         isValidBill(incoming(), userId);
       allow update: if isOwner(userId) &&
         isValidId(billId) &&
@@ -107,12 +242,12 @@ service cloud.firestore {
           // Terminal state lock: PAID invoices only permit updating notes
           (existing().status == 'PAID' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])) ||
-          // Mark DRAFT or PENDING invoice as PAID (or update status)
+          // Mark DRAFT or PENDING invoice as PAID (or update status + optional paymentMode/paidAt)
           (existing().status in ['DRAFT', 'PENDING'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])) ||
-          // Edit DRAFT or PENDING invoice details
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'paymentMode', 'paidAt', 'updatedAt'])) ||
+          // Edit DRAFT or PENDING invoice details (including holdTag, paymentMode, paidAt, and optional Khata fields on DRAFT finalize)
           (existing().status in ['DRAFT', 'PENDING'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'status', 'items', 'subtotal', 'discountPercent', 'discountAmount', 'taxPercent', 'taxAmount', 'total', 'notes', 'updatedAt']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'status', 'items', 'subtotal', 'discountPercent', 'discountAmount', 'taxPercent', 'taxAmount', 'total', 'notes', 'holdTag', 'amountPaid', 'creditAmount', 'khataCustomerId', 'paymentMode', 'paidAt', 'updatedAt']))
         );
       allow delete: if isOwner(userId) && isValidId(billId);
     }
@@ -123,7 +258,7 @@ service cloud.firestore {
       allow create: if isOwner(userId) &&
         isValidId(settingId) &&
         incoming().keys().hasAll(['userId', 'businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['userId', 'businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'upiId', 'receiptPhone', 'receiptAddress', 'receiptGstin', 'receiptHeaderNote', 'receiptFooterNote', 'createdAt', 'updatedAt']) &&
         isValidBusinessSettings(incoming(), userId);
       allow update: if isOwner(userId) &&
         isValidId(settingId) &&
@@ -131,10 +266,152 @@ service cloud.firestore {
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
         (
-          incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'upiId', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['receiptPhone', 'receiptAddress', 'receiptGstin', 'receiptHeaderNote', 'receiptFooterNote', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'currencySymbol', 'defaultTaxRate', 'invoicePrefix', 'nextInvoiceSeq', 'upiId', 'receiptPhone', 'receiptAddress', 'receiptGstin', 'receiptHeaderNote', 'receiptFooterNote', 'updatedAt']) ||
           incoming().diff(existing()).affectedKeys().hasOnly(['nextInvoiceSeq', 'updatedAt'])
         );
       allow delete: if isOwner(userId) && isValidId(settingId);
+    }
+
+    match /users/{userId}/khata/{customerId} {
+      allow get: if isOwner(userId) && isValidId(customerId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(customerId) &&
+        incoming().keys().hasAll(['userId', 'customerName', 'normalizedKey', 'currentBalance', 'totalCreditGiven', 'totalRepaid', 'lastActivityAt', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'customerName', 'customerPhone', 'normalizedKey', 'currentBalance', 'totalCreditGiven', 'totalRepaid', 'notes', 'lastActivityAt', 'createdAt', 'updatedAt']) &&
+        isValidKhataAccount(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(customerId) &&
+        isValidKhataAccount(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'normalizedKey', 'currentBalance', 'totalCreditGiven', 'totalRepaid', 'notes', 'lastActivityAt', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(customerId);
+
+      match /entries/{entryId} {
+        allow get: if isOwner(userId) && isValidId(customerId) && isValidId(entryId);
+        allow list: if isOwner(userId) && isValidId(customerId);
+        allow create: if isOwner(userId) &&
+          isValidId(customerId) &&
+          isValidId(entryId) &&
+          incoming().keys().hasAll(['userId', 'customerId', 'type', 'amount', 'balanceAfter', 'createdAt']) &&
+          incoming().keys().hasOnly(['userId', 'customerId', 'type', 'amount', 'balanceAfter', 'billId', 'invoiceNumber', 'note', 'paymentMode', 'createdAt']) &&
+          isValidKhataEntry(incoming(), userId, customerId);
+        // Append-only ledger history: entries cannot be altered after creation
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(customerId) && isValidId(entryId);
+      }
+    }
+
+    match /users/{userId}/purchases/{purchaseId} {
+      allow get: if isOwner(userId) && isValidId(purchaseId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(purchaseId) &&
+        incoming().keys().hasAll(['userId', 'supplierName', 'paymentStatus', 'items', 'subtotal', 'taxPercent', 'taxAmount', 'total', 'amountPaid', 'balanceDue', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'supplierName', 'supplierPhone', 'invoiceNumber', 'paymentStatus', 'items', 'subtotal', 'taxPercent', 'taxAmount', 'total', 'amountPaid', 'balanceDue', 'notes', 'paymentMode', 'createdAt', 'updatedAt']) &&
+        isValidPurchase(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(purchaseId) &&
+        isValidPurchase(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['amountPaid', 'balanceDue', 'paymentStatus', 'notes', 'paymentMode', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(purchaseId);
+    }
+
+    match /users/{userId}/purchaseReturns/{returnId} {
+      allow get: if isOwner(userId) && isValidId(returnId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(returnId) &&
+        incoming().keys().hasAll(['userId', 'supplierName', 'reason', 'settlementStatus', 'items', 'subtotal', 'taxPercent', 'taxAmount', 'total', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'returnNumber', 'linkedPurchaseId', 'linkedInvoiceNumber', 'supplierName', 'supplierPhone', 'reason', 'settlementStatus', 'items', 'subtotal', 'taxPercent', 'taxAmount', 'total', 'notes', 'paymentMode', 'createdAt', 'updatedAt']) &&
+        isValidPurchaseReturn(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(returnId) &&
+        isValidPurchaseReturn(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['settlementStatus', 'notes', 'paymentMode', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(returnId);
+    }
+
+    match /users/{userId}/voiceShortcuts/{shortcutId} {
+      allow get: if isOwner(userId) && isValidId(shortcutId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(shortcutId) &&
+        incoming().keys().hasAll(['userId', 'label', 'defaultStatus', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'label', 'promptText', 'defaultStatus', 'languageTag', 'createdAt', 'updatedAt']) &&
+        isValidVoiceShortcut(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(shortcutId) &&
+        isValidVoiceShortcut(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['label', 'promptText', 'defaultStatus', 'languageTag', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(shortcutId);
+    }
+
+    match /users/{userId}/purchaseOrders/{orderId} {
+      allow get: if isOwner(userId) && isValidId(orderId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(orderId) &&
+        incoming().keys().hasAll(['userId', 'supplierName', 'status', 'items', 'subtotal', 'taxPercent', 'taxAmount', 'total', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'poNumber', 'supplierName', 'supplierPhone', 'status', 'items', 'subtotal', 'taxPercent', 'taxAmount', 'total', 'linkedPurchaseId', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidPurchaseOrder(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(orderId) &&
+        isValidPurchaseOrder(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Terminal state lock: RECEIVED purchase orders only permit updating notes
+          (existing().status == 'RECEIVED' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])) ||
+          // Active DRAFT or SENT orders can transition status, edit details, or link purchaseId on receive
+          (existing().status in ['DRAFT', 'SENT'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'supplierName', 'supplierPhone', 'items', 'subtotal', 'taxPercent', 'taxAmount', 'total', 'linkedPurchaseId', 'updatedAt']))
+        );
+      allow delete: if isOwner(userId) && isValidId(orderId);
+    }
+
+    match /users/{userId}/cashEntries/{entryId} {
+      allow get: if isOwner(userId) && isValidId(entryId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(entryId) &&
+        incoming().keys().hasAll(['userId', 'direction', 'category', 'title', 'amount', 'paymentMode', 'entryDateKey', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'direction', 'category', 'title', 'amount', 'paymentMode', 'entryDateKey', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidCashEntry(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(entryId) &&
+        isValidCashEntry(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['direction', 'category', 'title', 'amount', 'paymentMode', 'entryDateKey', 'notes', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(entryId);
+    }
+
+    match /users/{userId}/itemDemands/{demandId} {
+      allow get: if isOwner(userId) && isValidId(demandId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(demandId) &&
+        incoming().keys().hasAll(['userId', 'itemName', 'requestedQty', 'priority', 'status', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'itemId', 'itemName', 'requestedQty', 'customerName', 'customerPhone', 'priority', 'status', 'notes', 'createdAt', 'updatedAt']) &&
+        isValidItemDemand(incoming(), userId);
+      allow update: if isOwner(userId) &&
+        isValidId(demandId) &&
+        isValidItemDemand(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['itemId', 'itemName', 'requestedQty', 'customerName', 'customerPhone', 'priority', 'status', 'notes', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(demandId);
     }
   }
 }

@@ -24,14 +24,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import com.example.ui.printing.ThermalPrintSheet
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -47,7 +51,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -75,7 +83,10 @@ import com.example.data.BillLineItem
 import com.example.data.BillStatus
 import com.example.data.BusinessSettings
 import com.example.data.InventoryItem
+import com.example.data.KhataAccount
+import com.example.data.KhataEntry
 import com.example.data.UiState
+import com.example.data.VoiceShortcut
 import com.example.ui.PendingBillDraft
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
@@ -85,20 +96,38 @@ import com.example.ui.theme.MonoFontFamily
 import com.example.util.formatCurrency
 import com.example.util.formatDateTime
 import com.example.util.formatPlainDecimal
+import kotlinx.coroutines.flow.Flow
 import kotlin.math.max
+
+private enum class BillingSubTab {
+    INVOICES,
+    KHATA
+}
 
 @Composable
 fun BillingScreen(
     billsState: UiState<List<Bill>>,
     inventoryState: UiState<List<InventoryItem>>,
+    khataAccountsState: UiState<List<KhataAccount>>,
     settings: BusinessSettings,
     isBusy: Boolean,
     openComposerTrigger: Boolean,
     prefilledDraft: PendingBillDraft?,
     onComposerTriggerConsumed: () -> Unit,
     onPrefilledDraftConsumed: () -> Unit,
+    requestedSubTab: com.example.ui.BillingTabTarget? = null,
+    onRequestedSubTabConsumed: () -> Unit = {},
+    resumeHeldBillTrigger: Bill? = null,
+    onResumeHeldBillConsumed: () -> Unit = {},
     onOpenCalculator: () -> Unit,
     onOpenVoiceBilling: () -> Unit,
+    onOpenScanner: () -> Unit = {},
+    customVoiceShortcuts: List<VoiceShortcut> = emptyList(),
+    onLaunchVoiceShortcut: (VoiceShortcutLaunch) -> Unit = {},
+    onAddVoiceShortcut: () -> Unit = {},
+    onEditVoiceShortcut: (VoiceShortcut) -> Unit = {},
+    onManageVoiceShortcuts: () -> Unit = {},
+    observeKhataEntries: (String) -> Flow<List<KhataEntry>>,
     onCreateBill: (
         customerName: String,
         customerPhone: String,
@@ -107,32 +136,155 @@ fun BillingScreen(
         discountPercent: Double,
         taxPercent: Double,
         notes: String,
+        recordToKhata: Boolean,
+        amountPaidNow: Double,
+        khataAccountSnapshot: KhataAccount?,
+        paymentMode: com.example.data.PaymentMode,
         onSuccess: () -> Unit
     ) -> Unit,
-    onMarkPaid: (String, () -> Unit) -> Unit,
+    onHoldBill: (
+        existingBillId: String?,
+        existingInvoiceNumber: String?,
+        holdTag: String,
+        customerName: String,
+        customerPhone: String,
+        items: List<BillLineItem>,
+        discountPercent: Double,
+        taxPercent: Double,
+        notes: String,
+        onSuccess: (billId: String, invoiceNumber: String) -> Unit
+    ) -> Unit,
+    onFinalizeHeldBill: (
+        billId: String,
+        invoiceNumber: String,
+        customerName: String,
+        customerPhone: String,
+        targetStatus: BillStatus,
+        items: List<BillLineItem>,
+        discountPercent: Double,
+        taxPercent: Double,
+        notes: String,
+        recordToKhata: Boolean,
+        amountPaidNow: Double,
+        khataAccountSnapshot: KhataAccount?,
+        paymentMode: com.example.data.PaymentMode,
+        onSuccess: () -> Unit
+    ) -> Unit,
+    onMarkPaid: (String, com.example.data.PaymentMode, () -> Unit) -> Unit,
     onUpdateNotes: (String, String, () -> Unit) -> Unit,
     onDeleteBill: (String, () -> Unit) -> Unit,
+    onSaveKhataCustomer: (
+        existingId: String?,
+        name: String,
+        phone: String,
+        notes: String,
+        openingCredit: Double,
+        onSuccess: () -> Unit
+    ) -> Unit,
+    onRecordKhataPayment: (
+        account: KhataAccount,
+        amount: Double,
+        isSettlement: Boolean,
+        note: String,
+        paymentMode: com.example.data.PaymentMode,
+        onSuccess: () -> Unit
+    ) -> Unit,
+    onRecordStandaloneKhataCredit: (
+        account: KhataAccount,
+        amount: Double,
+        note: String,
+        onSuccess: () -> Unit
+    ) -> Unit,
+    onDeleteKhataAccount: (customerId: String, customerName: String, onSuccess: () -> Unit) -> Unit,
+    onNotify: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val currency = settings.currencySymbol
     val bills = (billsState as? UiState.Success)?.data ?: emptyList()
     val inventory = (inventoryState as? UiState.Success)?.data ?: emptyList()
+    val khataAccounts = (khataAccountsState as? UiState.Success)?.data ?: emptyList()
+    val khataDueCount = remember(khataAccounts) { khataAccounts.count { it.hasDueBalance } }
 
+    var activeSubTab by remember { mutableStateOf(BillingSubTab.INVOICES) }
     var searchQuery by remember { mutableStateOf("") }
     var statusFilter by remember { mutableStateOf<BillStatus?>(null) }
     var showComposer by remember { mutableStateOf(false) }
-    var activeDraft by remember { mutableStateOf<PendingBillDraft?>(null) }
+    var nextTabSeq by remember { mutableStateOf(1) }
+    var composerTabs by remember {
+        mutableStateOf(listOf(draftToComposerTab(null, settings.defaultTaxRate, "tab_0")))
+    }
+    var activeTabId by remember { mutableStateOf("tab_0") }
     var selectedBillId by remember { mutableStateOf<String?>(null) }
     var billToDelete by remember { mutableStateOf<Bill?>(null) }
+    var billToPrint by remember { mutableStateOf<Bill?>(null) }
 
     val selectedBill = bills.firstOrNull { it.id == selectedBillId }
+    val heldBills by remember(bills) {
+        derivedStateOf {
+            bills.filter { it.isHeld }
+                .sortedByDescending { (it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L }
+        }
+    }
+
+    fun openBlankTabOrFocusComposer(draft: PendingBillDraft?) {
+        val newId = "tab_${nextTabSeq++}"
+        val freshTab = draftToComposerTab(draft, settings.defaultTaxRate, newId)
+        composerTabs = if (draft != null) {
+            if (composerTabs.size == 1 && !composerTabs.first().hasContent && !composerTabs.first().isHeldInCloud) {
+                listOf(freshTab)
+            } else {
+                (composerTabs + freshTab).takeLast(MAX_OPEN_BILL_TABS)
+            }
+        } else if (composerTabs.isEmpty()) {
+            listOf(freshTab)
+        } else {
+            composerTabs
+        }
+        activeTabId = if (draft != null) freshTab.tabId else composerTabs.last().tabId
+        showComposer = true
+    }
+
+    fun resumeHeldBill(bill: Bill) {
+        val newId = "tab_${nextTabSeq++}"
+        val (updatedTabs, targetId) = findOrOpenHeldBillTab(composerTabs, bill, newId)
+        composerTabs = updatedTabs
+        activeTabId = targetId
+        showComposer = true
+    }
 
     LaunchedEffect(openComposerTrigger) {
         if (openComposerTrigger) {
-            activeDraft = prefilledDraft
-            showComposer = true
+            openBlankTabOrFocusComposer(prefilledDraft)
             onComposerTriggerConsumed()
             if (prefilledDraft != null) onPrefilledDraftConsumed()
+        }
+    }
+
+    LaunchedEffect(requestedSubTab) {
+        when (requestedSubTab) {
+            com.example.ui.BillingTabTarget.INVOICES -> {
+                activeSubTab = BillingSubTab.INVOICES
+                statusFilter = null
+                onRequestedSubTabConsumed()
+            }
+            com.example.ui.BillingTabTarget.HELD -> {
+                activeSubTab = BillingSubTab.INVOICES
+                statusFilter = BillStatus.DRAFT
+                onRequestedSubTabConsumed()
+            }
+            com.example.ui.BillingTabTarget.KHATA -> {
+                activeSubTab = BillingSubTab.KHATA
+                onRequestedSubTabConsumed()
+            }
+            null -> Unit
+        }
+    }
+
+    LaunchedEffect(resumeHeldBillTrigger) {
+        resumeHeldBillTrigger?.let { bill ->
+            activeSubTab = BillingSubTab.INVOICES
+            resumeHeldBill(bill)
+            onResumeHeldBillConsumed()
         }
     }
 
@@ -143,13 +295,63 @@ fun BillingScreen(
                 val matchesStatus = statusFilter == null || bill.billStatus == statusFilter
                 val matchesQuery = q.isEmpty() ||
                     bill.customerName.lowercase().contains(q) ||
-                    bill.invoiceNumber.lowercase().contains(q)
+                    bill.invoiceNumber.lowercase().contains(q) ||
+                    bill.holdTag.lowercase().contains(q)
                 matchesStatus && matchesQuery
             }
         }
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize()) {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            SegmentedButton(
+                selected = activeSubTab == BillingSubTab.INVOICES,
+                onClick = { activeSubTab = BillingSubTab.INVOICES },
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                modifier = Modifier.testTag("billing_tab_invoices")
+            ) {
+                Text(stringResource(R.string.billing_tab_invoices), maxLines = 1)
+            }
+            SegmentedButton(
+                selected = activeSubTab == BillingSubTab.KHATA,
+                onClick = { activeSubTab = BillingSubTab.KHATA },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                modifier = Modifier.testTag("billing_tab_khata")
+            ) {
+                val label = if (khataDueCount > 0) {
+                    "${stringResource(R.string.billing_tab_khata)} ($khataDueCount)"
+                } else {
+                    stringResource(R.string.billing_tab_khata)
+                }
+                Text(label, maxLines = 1)
+            }
+        }
+
+        if (activeSubTab == BillingSubTab.KHATA) {
+            KhataTabContent(
+                khataAccountsState = khataAccountsState,
+                settings = settings,
+                isBusy = isBusy,
+                observeKhataEntries = observeKhataEntries,
+                onSaveCustomer = onSaveKhataCustomer,
+                onRecordPayment = onRecordKhataPayment,
+                onRecordCredit = onRecordStandaloneKhataCredit,
+                onDeleteAccount = onDeleteKhataAccount,
+                onNotify = onNotify,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
         Column(modifier = Modifier.fillMaxSize()) {
             Column(
                 modifier = Modifier
@@ -179,6 +381,15 @@ fun BillingScreen(
                         .testTag("billing_search_input")
                 )
 
+                VoiceShortcutChipStrip(
+                    customShortcuts = customVoiceShortcuts,
+                    onLaunchShortcut = onLaunchVoiceShortcut,
+                    onAddCustomShortcut = onAddVoiceShortcut,
+                    onEditCustomShortcut = onEditVoiceShortcut,
+                    onManageShortcuts = onManageVoiceShortcuts,
+                    modifier = Modifier.testTag("billing_voice_shortcut_strip")
+                )
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -192,14 +403,24 @@ fun BillingScreen(
                     )
                     BillStatus.entries.forEach { st ->
                         val count = bills.count { it.billStatus == st }
+                        val chipLabel = if (st == BillStatus.DRAFT) "Held ($count)" else "${st.label} ($count)"
                         FilterChip(
                             selected = statusFilter == st,
                             onClick = { statusFilter = st },
-                            label = { Text("${st.label} ($count)") }
+                            label = { Text(chipLabel) }
                         )
                     }
                 }
             }
+
+            // Quick-resume strip for cloud-synced Held/Parked bills
+            HeldBillsStrip(
+                heldBills = heldBills,
+                currency = currency,
+                onResumeBill = ::resumeHeldBill,
+                onDeleteBill = { billToDelete = it },
+                modifier = Modifier.testTag("billing_held_strip")
+            )
 
             when (billsState) {
                 is UiState.Loading -> {
@@ -219,10 +440,7 @@ fun BillingScreen(
                             else "Try another search query or status tab.",
                             actionLabel = if (bills.isEmpty()) "New bill" else null,
                             onAction = if (bills.isEmpty()) {
-                                {
-                                    activeDraft = null
-                                    showComposer = true
-                                }
+                                { openBlankTabOrFocusComposer(null) }
                             } else null
                         )
                     } else {
@@ -260,6 +478,17 @@ fun BillingScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             FloatingActionButton(
+                onClick = onOpenScanner,
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .size(52.dp)
+                    .testTag("scan_bill_fab")
+            ) {
+                Icon(Icons.Rounded.QrCodeScanner, contentDescription = stringResource(R.string.cd_open_scanner))
+            }
+            FloatingActionButton(
                 onClick = onOpenVoiceBilling,
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -271,10 +500,7 @@ fun BillingScreen(
                 Icon(Icons.Rounded.Mic, contentDescription = "Voice billing")
             }
             FloatingActionButton(
-                onClick = {
-                    activeDraft = null
-                    showComposer = true
-                },
+                onClick = { openBlankTabOrFocusComposer(null) },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = RoundedCornerShape(18.dp),
@@ -284,26 +510,116 @@ fun BillingScreen(
             }
         }
     }
+    }
+    }
 
     if (showComposer) {
-        NewBillComposerSheet(
+        MultiBillComposerSheet(
             settings = settings,
             inventory = inventory,
-            prefilledDraft = activeDraft,
+            khataAccounts = khataAccounts,
+            tabs = composerTabs,
+            activeTabId = activeTabId,
             isBusy = isBusy,
+            onUpdateTabs = { nextTabs, nextActiveId ->
+                composerTabs = nextTabs
+                activeTabId = nextActiveId
+            },
+            onCreateBlankTab = {
+                if (composerTabs.size < MAX_OPEN_BILL_TABS) {
+                    val newId = "tab_${nextTabSeq++}"
+                    val blank = draftToComposerTab(null, settings.defaultTaxRate, newId)
+                    composerTabs = composerTabs + blank
+                    activeTabId = newId
+                }
+            },
             onOpenCalculator = {
                 showComposer = false
-                activeDraft = null
                 onOpenCalculator()
             },
-            onDismiss = {
-                showComposer = false
-                activeDraft = null
+            onDismiss = { showComposer = false },
+            onHoldTab = { tab ->
+                val discountPct = (tab.discountInput.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 100.0)
+                val taxPct = (tab.taxInput.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 100.0)
+                onHoldBill(
+                    tab.existingBillId,
+                    tab.existingInvoiceNumber,
+                    tab.holdTag,
+                    tab.customerName,
+                    tab.customerPhone,
+                    tab.items,
+                    discountPct,
+                    taxPct,
+                    tab.notes
+                ) { _, _ ->
+                    val remaining = composerTabs.filterNot { it.tabId == tab.tabId }
+                    if (remaining.isEmpty()) {
+                        val freshId = "tab_${nextTabSeq++}"
+                        composerTabs = listOf(draftToComposerTab(null, settings.defaultTaxRate, freshId))
+                        activeTabId = freshId
+                        showComposer = false
+                    } else {
+                        composerTabs = remaining
+                        activeTabId = remaining.last().tabId
+                    }
+                }
             },
-            onSubmit = { customer, phone, status, lineItems, discountPct, taxPct, notes ->
-                onCreateBill(customer, phone, status, lineItems, discountPct, taxPct, notes) {
-                    showComposer = false
-                    activeDraft = null
+            onFinalizeTab = { tab, targetStatus ->
+                val discountPct = (tab.discountInput.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 100.0)
+                val taxPct = (tab.taxInput.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 100.0)
+                val paidNow = (tab.paidNowInput.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+                val matchedKhata = tab.selectedKhataAccount?.takeIf {
+                    it.customerName.equals(tab.customerName.trim(), ignoreCase = true) ||
+                        (tab.customerPhone.isNotBlank() && it.customerPhone == tab.customerPhone.trim())
+                }
+                val afterFinalize = {
+                    val remaining = composerTabs.filterNot { it.tabId == tab.tabId }
+                    if (remaining.isEmpty()) {
+                        val freshId = "tab_${nextTabSeq++}"
+                        composerTabs = listOf(draftToComposerTab(null, settings.defaultTaxRate, freshId))
+                        activeTabId = freshId
+                        showComposer = false
+                    } else {
+                        composerTabs = remaining
+                        activeTabId = remaining.last().tabId
+                    }
+                    if (tab.recordToKhata) {
+                        activeSubTab = BillingSubTab.KHATA
+                    }
+                }
+
+                if (!tab.existingBillId.isNullOrBlank()) {
+                    onFinalizeHeldBill(
+                        tab.existingBillId,
+                        tab.existingInvoiceNumber.orEmpty(),
+                        tab.customerName,
+                        tab.customerPhone,
+                        targetStatus,
+                        tab.items,
+                        discountPct,
+                        taxPct,
+                        tab.notes,
+                        tab.recordToKhata,
+                        paidNow,
+                        matchedKhata,
+                        tab.paymentMode,
+                        afterFinalize
+                    )
+                } else {
+                    onCreateBill(
+                        tab.customerName,
+                        tab.customerPhone,
+                        targetStatus,
+                        tab.items,
+                        discountPct,
+                        taxPct,
+                        tab.notes,
+                        tab.recordToKhata,
+                        paidNow,
+                        matchedKhata,
+                        tab.paymentMode,
+                        afterFinalize
+                    )
                 }
             }
         )
@@ -315,9 +631,31 @@ fun BillingScreen(
             settings = settings,
             isBusy = isBusy,
             onDismiss = { selectedBillId = null },
-            onMarkPaid = { onMarkPaid(bill.id) {} },
+            onResumeHeld = {
+                selectedBillId = null
+                resumeHeldBill(bill)
+            },
+            onPrintClick = { billToPrint = bill },
+            onMarkPaid = { mode -> onMarkPaid(bill.id, mode) {} },
             onSaveNotes = { updatedNotes -> onUpdateNotes(bill.id, updatedNotes) {} },
             onRequestDelete = { billToDelete = bill }
+        )
+    }
+
+    billToPrint?.let { bill ->
+        val linkedKhata = remember(bill.khataCustomerId, khataAccounts) {
+            if (bill.khataCustomerId.isNotBlank()) {
+                khataAccounts.firstOrNull { it.id == bill.khataCustomerId }
+            } else {
+                null
+            }
+        }
+        ThermalPrintSheet(
+            bill = bill,
+            settings = settings,
+            linkedKhataAccount = linkedKhata,
+            onDismiss = { billToPrint = null },
+            onNotify = onNotify
         )
     }
 
@@ -385,10 +723,24 @@ private fun BillListCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                     StatusBadge(
-                        text = bill.billStatus.label.uppercase(),
+                        text = if (bill.isHeld) "HELD" else bill.billStatus.label.uppercase(),
                         containerColor = badgeBg,
                         contentColor = badgeFg
                     )
+                    if (bill.holdTag.isNotBlank()) {
+                        StatusBadge(
+                            text = bill.holdTag,
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    if (bill.isKhataBill) {
+                        StatusBadge(
+                            text = "KHATA",
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
@@ -425,496 +777,14 @@ private fun statusColors(status: BillStatus) = when (status) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NewBillComposerSheet(
-    settings: BusinessSettings,
-    inventory: List<InventoryItem>,
-    prefilledDraft: PendingBillDraft?,
-    isBusy: Boolean,
-    onOpenCalculator: () -> Unit,
-    onDismiss: () -> Unit,
-    onSubmit: (
-        customerName: String,
-        customerPhone: String,
-        status: BillStatus,
-        items: List<BillLineItem>,
-        discountPercent: Double,
-        taxPercent: Double,
-        notes: String
-    ) -> Unit
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val currency = settings.currencySymbol
-
-    var customerName by remember { mutableStateOf(prefilledDraft?.customerName ?: "") }
-    var customerPhone by remember { mutableStateOf(prefilledDraft?.customerPhone ?: "") }
-    var discountInput by remember {
-        mutableStateOf(
-            if (prefilledDraft != null && prefilledDraft.discountPercent > 0.0) {
-                formatPlainDecimal(prefilledDraft.discountPercent)
-            } else "0"
-        )
-    }
-    var taxInput by remember { mutableStateOf(formatPlainDecimal(settings.defaultTaxRate)) }
-    var notes by remember { mutableStateOf(prefilledDraft?.notes ?: "") }
-    var showInventoryPicker by remember { mutableStateOf(false) }
-    var showCustomItemDialog by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
-
-    val lineItems = remember {
-        mutableStateListOf<BillLineItem>().apply {
-            if (prefilledDraft != null) {
-                if (prefilledDraft.items.isNotEmpty()) {
-                    addAll(prefilledDraft.items)
-                } else if (prefilledDraft.customUnitPrice > 0.0) {
-                    add(
-                        BillLineItem(
-                            itemId = "",
-                            name = prefilledDraft.customItemName,
-                            quantity = 1L,
-                            unitPrice = prefilledDraft.customUnitPrice
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    val subtotal = lineItems.sumOf { it.lineTotal }
-    val discountPct = (discountInput.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 100.0)
-    val discountAmt = subtotal * (discountPct / 100.0)
-    val taxable = max(0.0, subtotal - discountAmt)
-    val taxPct = (taxInput.toDoubleOrNull() ?: 0.0).coerceIn(0.0, 100.0)
-    val taxAmt = taxable * (taxPct / 100.0)
-    val grandTotal = taxable + taxAmt
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
-                .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("New invoice", style = MaterialTheme.typography.headlineMedium)
-                    Text(
-                        text = "${settings.invoicePrefix}-${settings.nextInvoiceSeq}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                TextButton(onClick = onOpenCalculator) {
-                    Icon(Icons.Rounded.Calculate, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Calculator")
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedTextField(
-                    value = customerName,
-                    onValueChange = { customerName = it.take(100) },
-                    label = { Text("Customer") },
-                    placeholder = { Text("Walk-in Customer") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1.3f)
-                        .testTag("bill_customer_input")
-                )
-                OutlinedTextField(
-                    value = customerPhone,
-                    onValueChange = { customerPhone = it.take(30) },
-                    label = { Text("Phone") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            // Add line item actions
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = { showInventoryPicker = true },
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("pick_inventory_item_button")
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("From stock")
-                }
-                OutlinedButton(
-                    onClick = { showCustomItemDialog = true },
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("add_custom_item_button")
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Custom line")
-                }
-            }
-
-            // Line items list
-            if (lineItems.isEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "No items added yet. Pick from stock or add a custom line.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
-                    )
-                }
-            } else {
-                lineItems.forEachIndexed { index, line ->
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = line.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${formatCurrency(line.unitPrice, currency)} ea • ${formatCurrency(line.lineTotal, currency)}",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            StockStepper(
-                                quantity = line.quantity,
-                                onDecrement = {
-                                    if (line.quantity <= 1L) lineItems.removeAt(index)
-                                    else lineItems[index] = line.copy(quantity = line.quantity - 1L)
-                                },
-                                onIncrement = {
-                                    lineItems[index] = line.copy(quantity = line.quantity + 1L)
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedTextField(
-                    value = discountInput,
-                    onValueChange = { discountInput = it.filter { c -> c.isDigit() || c == '.' }.take(6) },
-                    label = { Text("Discount %") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = taxInput,
-                    onValueChange = { taxInput = it.filter { c -> c.isDigit() || c == '.' }.take(6) },
-                    label = { Text("Tax %") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
-            OutlinedTextField(
-                value = notes,
-                onValueChange = { notes = it.take(300) },
-                label = { Text("Notes (optional)") },
-                maxLines = 2,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // Totals breakdown
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    SummaryRow("Subtotal", formatCurrency(subtotal, currency))
-                    if (discountAmt > 0.0) {
-                        SummaryRow("Discount ($discountPct%)", "-${formatCurrency(discountAmt, currency)}")
-                    }
-                    SummaryRow("Tax (${formatPlainDecimal(taxPct)}%)", formatCurrency(taxAmt, currency))
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 6.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Grand Total",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = formatCurrency(grandTotal, currency),
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                fontFamily = MonoFontFamily,
-                                fontWeight = FontWeight.Bold
-                            ),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            }
-
-            if (errorText != null) {
-                Text(
-                    text = errorText ?: "",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        if (lineItems.isEmpty()) errorText = "Add at least one item."
-                        else onSubmit(customerName, customerPhone, BillStatus.DRAFT, lineItems.toList(), discountPct, taxPct, notes)
-                    },
-                    enabled = !isBusy,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(0.9f)
-                        .height(50.dp)
-                ) {
-                    Text("Draft")
-                }
-                FilledTonalButton(
-                    onClick = {
-                        if (lineItems.isEmpty()) errorText = "Add at least one item."
-                        else onSubmit(customerName, customerPhone, BillStatus.PENDING, lineItems.toList(), discountPct, taxPct, notes)
-                    },
-                    enabled = !isBusy,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp)
-                        .testTag("save_bill_pending_button")
-                ) {
-                    Text("Pending")
-                }
-                Button(
-                    onClick = {
-                        if (lineItems.isEmpty()) errorText = "Add at least one item."
-                        else onSubmit(customerName, customerPhone, BillStatus.PAID, lineItems.toList(), discountPct, taxPct, notes)
-                    },
-                    enabled = !isBusy,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1.1f)
-                        .height(50.dp)
-                        .testTag("save_bill_paid_button")
-                ) {
-                    Text("Mark Paid")
-                }
-            }
-        }
-    }
-
-    if (showInventoryPicker) {
-        AlertDialog(
-            onDismissRequest = { showInventoryPicker = false },
-            title = { Text("Add from inventory") },
-            text = {
-                if (inventory.isEmpty()) {
-                    Text("Your inventory is empty. Add items in the Inventory tab first or use Custom line.")
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(inventory, key = { "pick_${it.id}" }) { inv ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        val existingIdx = lineItems.indexOfFirst { it.itemId == inv.id }
-                                        if (existingIdx >= 0) {
-                                            val current = lineItems[existingIdx]
-                                            lineItems[existingIdx] = current.copy(quantity = current.quantity + 1L)
-                                        } else {
-                                            lineItems.add(
-                                                BillLineItem(
-                                                    itemId = inv.id,
-                                                    name = inv.name,
-                                                    quantity = 1L,
-                                                    unitPrice = inv.unitPrice
-                                                )
-                                            )
-                                        }
-                                        errorText = null
-                                        showInventoryPicker = false
-                                    }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(inv.name, style = MaterialTheme.typography.titleSmall, maxLines = 1)
-                                        Text(
-                                            text = "${inv.quantity} ${inv.unit} in stock",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (inv.isOutOfStock) MaterialTheme.colorScheme.error
-                                            else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Text(
-                                        text = formatCurrency(inv.unitPrice, currency),
-                                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showInventoryPicker = false }) {
-                    Text(stringResource(R.string.cd_close))
-                }
-            }
-        )
-    }
-
-    if (showCustomItemDialog) {
-        var customName by remember { mutableStateOf("") }
-        var customPrice by remember { mutableStateOf("") }
-        var customQty by remember { mutableStateOf("1") }
-        AlertDialog(
-            onDismissRequest = { showCustomItemDialog = false },
-            title = { Text("Add custom line item") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = customName,
-                        onValueChange = { customName = it.take(100) },
-                        label = { Text("Description") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = customPrice,
-                            onValueChange = { customPrice = it.filter { c -> c.isDigit() || c == '.' }.take(12) },
-                            label = { Text("Price ($currency)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1.3f)
-                        )
-                        OutlinedTextField(
-                            value = customQty,
-                            onValueChange = { customQty = it.filter(Char::isDigit).take(5) },
-                            label = { Text("Qty") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(0.7f)
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val price = customPrice.toDoubleOrNull() ?: 0.0
-                        val qty = (customQty.toLongOrNull() ?: 1L).coerceAtLeast(1L)
-                        if (customName.isNotBlank() && price >= 0.0) {
-                            lineItems.add(
-                                BillLineItem(
-                                    itemId = "",
-                                    name = customName.trim(),
-                                    quantity = qty,
-                                    unitPrice = price
-                                )
-                            )
-                            errorText = null
-                            showCustomItemDialog = false
-                        }
-                    }
-                ) {
-                    Text("Add")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCustomItemDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            }
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
 private fun BillDetailSheet(
     bill: Bill,
     settings: BusinessSettings,
     isBusy: Boolean,
     onDismiss: () -> Unit,
-    onMarkPaid: () -> Unit,
+    onResumeHeld: () -> Unit,
+    onPrintClick: () -> Unit,
+    onMarkPaid: (com.example.data.PaymentMode) -> Unit,
     onSaveNotes: (String) -> Unit,
     onRequestDelete: () -> Unit
 ) {
@@ -923,6 +793,7 @@ private fun BillDetailSheet(
     val currency = settings.currencySymbol
     val (badgeBg, badgeFg) = statusColors(bill.billStatus)
     var noteDraft by remember(bill.id, bill.notes) { mutableStateOf(bill.notes) }
+    var selectedPaidMode by remember(bill.id) { mutableStateOf(bill.resolvedPaymentMode) }
 
     val receiptText = remember(bill, settings) {
         buildString {
@@ -942,6 +813,10 @@ private fun BillDetailSheet(
             }
             appendLine("Tax (${formatPlainDecimal(bill.taxPercent)}%): ${formatCurrency(bill.taxAmount, currency)}")
             appendLine("TOTAL: ${formatCurrency(bill.total, currency)}")
+            if (bill.isKhataBill) {
+                appendLine("Paid now: ${formatCurrency(bill.amountPaid, currency)}")
+                appendLine("Added to Khata: ${formatCurrency(bill.creditAmount, currency)}")
+            }
             if (bill.notes.isNotBlank()) appendLine("Notes: ${bill.notes}")
         }
     }
@@ -976,6 +851,13 @@ private fun BillDetailSheet(
                             containerColor = badgeBg,
                             contentColor = badgeFg
                         )
+                        if (bill.isKhataBill) {
+                            StatusBadge(
+                                text = "KHATA",
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
                     }
                     Text(
                         text = formatDateTime(bill.createdAt),
@@ -984,6 +866,16 @@ private fun BillDetailSheet(
                     )
                 }
                 Row {
+                    IconButton(
+                        onClick = onPrintClick,
+                        modifier = Modifier.testTag("bill_detail_print_button")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Print,
+                            contentDescription = stringResource(R.string.cd_print_bill),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     IconButton(onClick = {
                         val sendIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
@@ -1062,6 +954,11 @@ private fun BillDetailSheet(
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
+                    if (bill.isKhataBill) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SummaryRow("Paid now", formatCurrency(bill.amountPaid, currency))
+                        SummaryRow("Added to Khata", formatCurrency(bill.creditAmount, currency))
+                    }
                 }
             }
 
@@ -1073,6 +970,33 @@ private fun BillDetailSheet(
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             )
+
+            if (bill.billStatus != BillStatus.PAID) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Payment mode",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    PaymentModeSelector(
+                        selectedMode = selectedPaidMode,
+                        onSelectMode = { selectedPaidMode = it },
+                        testTagPrefix = "bill_detail_paid_mode"
+                    )
+                }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Collected via",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    PaymentModeBadge(mode = bill.resolvedPaymentMode)
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1090,7 +1014,7 @@ private fun BillDetailSheet(
                 }
                 if (bill.billStatus != BillStatus.PAID) {
                     Button(
-                        onClick = onMarkPaid,
+                        onClick = { onMarkPaid(selectedPaidMode) },
                         enabled = !isBusy,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
@@ -1103,6 +1027,33 @@ private fun BillDetailSheet(
                         Text("Mark Paid")
                     }
                 }
+            }
+
+            if (bill.isHeld) {
+                Button(
+                    onClick = onResumeHeld,
+                    enabled = !isBusy,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("bill_detail_resume_held_cta")
+                ) {
+                    Text(stringResource(R.string.resume_held_cta), fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            FilledTonalButton(
+                onClick = onPrintClick,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("bill_detail_print_receipt_cta")
+            ) {
+                Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Print thermal receipt", fontWeight = FontWeight.SemiBold)
             }
         }
     }
