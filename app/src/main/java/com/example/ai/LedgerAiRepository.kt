@@ -297,6 +297,7 @@ class LedgerAiRepository {
         storeSnapshot: String,
         onPartialText: (String) -> Unit
     ): String {
+        ensureFirebaseAiAvailable()
         val groundedMessage = buildString {
             appendLine("[Current Store Snapshot]")
             appendLine(storeSnapshot)
@@ -323,6 +324,7 @@ class LedgerAiRepository {
     }
 
     suspend fun generateHealthReport(storeSnapshot: String): AiHealthReport {
+        ensureFirebaseAiAvailable()
         val prompt = buildString {
             appendLine("Review this store snapshot and return a concise health check.")
             appendLine("Estimate restock cost for out-of-stock and low-stock SKUs (using cost * units needed to reach 2x threshold), or 'N/A' if none.")
@@ -371,6 +373,7 @@ class LedgerAiRepository {
         settings: BusinessSettings,
         inventory: List<InventoryItem>
     ): ParsedVoiceBill {
+        ensureFirebaseAiAvailable()
         val catalogText = if (inventory.isEmpty()) {
             "(Catalog is currently empty; create custom line items with empty inventoryItemId.)"
         } else {

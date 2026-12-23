@@ -67,3 +67,12 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }
+
+fun ensureFirebaseAiAvailable() {
+    val initialized = runCatching { FirebaseApp.getInstance() }.isSuccess
+    if (!initialized) {
+        throw IllegalStateException(
+            "Cloud AI is disabled in local offline mode. Billing, Inventory, Khata, Day Book, Printing & Calculator work offline."
+        )
+    }
+}

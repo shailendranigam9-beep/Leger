@@ -1,7 +1,9 @@
 package com.example.voice
 
 import android.util.Log
+import com.example.ai.ensureFirebaseAiAvailable
 import com.example.data.Bill
+import com.example.ai.ensureFirebaseAiAvailable
 import com.example.data.BillStatus
 import com.example.data.BusinessSettings
 import com.example.data.DemandPriority
@@ -277,6 +279,7 @@ class VoiceIntentAiRepository {
         purchaseReturns: List<PurchaseReturn>,
         preferredLocale: VoiceLocaleOption
     ): VoiceIntentResult {
+        ensureFirebaseAiAvailable()
         val snapshot = buildCompactContext(
             screenContext = screenContext,
             settings = settings,

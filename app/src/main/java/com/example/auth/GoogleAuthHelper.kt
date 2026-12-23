@@ -97,9 +97,14 @@ fun attemptAutoSignIn(
         onUnauthenticated()
         return
     }
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (_: Exception) {
+    val clientIdResId = context.resources.getIdentifier(
+        "default_web_client_id",
+        "string",
+        context.packageName
+    )
+    val clientId = if (clientIdResId != 0) {
+        context.getString(clientIdResId)
+    } else {
         onUnauthenticated()
         return
     }
@@ -141,9 +146,14 @@ fun onGoogleSignInClicked(
         onAuthError("Unable to launch Google Sign-In without an Activity context.")
         return
     }
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (_: Exception) {
+    val clientIdResId = context.resources.getIdentifier(
+        "default_web_client_id",
+        "string",
+        context.packageName
+    )
+    val clientId = if (clientIdResId != 0) {
+        context.getString(clientIdResId)
+    } else {
         onAuthError("Google Sign-In configuration missing: default_web_client_id not found.")
         return
     }

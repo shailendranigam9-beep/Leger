@@ -170,6 +170,7 @@ class DemandForecastRepository {
         waitingRequests: List<ItemDemandRequest>,
         windowDays: Int
     ): DemandForecastReport {
+        ensureFirebaseAiAvailable()
         val snapshot = buildForecastSnapshot(settings, metrics, waitingRequests, windowDays)
         val rawJson = runWithFallback { model ->
             val buffer = StringBuilder()

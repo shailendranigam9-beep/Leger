@@ -66,7 +66,7 @@ fun SettingsBottomSheet(
     onDismiss: () -> Unit,
     onOpenPrinterSetup: () -> Unit,
     onSave: (businessName: String, currency: String, taxRate: Double, prefix: String, upiId: String) -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val printerPrefs = remember(context) { ThermalPrinterPrefs.load(context) }
@@ -325,27 +325,29 @@ fun SettingsBottomSheet(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (onSignOut != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            OutlinedButton(
-                onClick = onSignOut,
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = MaterialTheme.colorScheme.error
-                ),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .testTag("sign_out_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.sign_out))
+                OutlinedButton(
+                    onClick = onSignOut,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("sign_out_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Logout,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.sign_out))
+                }
             }
         }
     }

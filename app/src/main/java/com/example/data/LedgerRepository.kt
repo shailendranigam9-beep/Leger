@@ -1,202 +1,206 @@
 package com.example.data
 
-import com.google.firebase.Firebase
+import android.content.Context
+import android.util.Log
 import com.google.firebase.Timestamp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Date
+import java.util.UUID
 import kotlin.math.max
-import kotlin.math.roundToLong
 
-class LedgerRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
-) {
-    private fun requireUserId(expectedUserId: String? = null): String {
-        val uid = auth.currentUser?.uid
-            ?: throw IllegalStateException("Please sign in with Google to continue.")
-        if (expectedUserId != null && uid != expectedUserId) {
-            throw IllegalStateException("Signed-in account changed. Please try again.")
-        }
-        return uid
+/**
+ * Local offline-first LedgerRepository backed by an atomic JSON file in app internal storage.
+ * No login, Firebase Auth, Firestore, or google-services.json required.
+ */
+class LedgerRepository(private val dbFile: File) {
+
+    constructor(context: Context) : this(File(context.applicationContext.filesDir, DB_FILE_NAME))
+
+    companion object {
+        const val LOCAL_USER_ID = "local_user"
+        private const val DB_FILE_NAME = "ledgerly_local_db.json"
+        private const val TAG = "LocalLedgerRepo"
+
+        @Volatile
+        private var instance: LedgerRepository? = null
+
+        fun getInstance(context: Context): LedgerRepository =
+            instance ?: synchronized(this) {
+                instance ?: LedgerRepository(context.applicationContext).also { instance = it }
+            }
     }
 
-    private fun inventoryCollection(userId: String) =
-        db.collection("users").document(userId).collection("inventory")
+    private data class LocalDatabaseState(
+        val inventory: List<InventoryItem> = emptyList(),
+        val bills: List<Bill> = emptyList(),
+        val settings: BusinessSettings = BusinessSettings(userId = LOCAL_USER_ID),
+        val khataAccounts: List<KhataAccount> = emptyList(),
+        val khataEntries: Map<String, List<KhataEntry>> = emptyMap(),
+        val purchases: List<Purchase> = emptyList(),
+        val purchaseReturns: List<PurchaseReturn> = emptyList(),
+        val voiceShortcuts: List<VoiceShortcut> = emptyList(),
+        val purchaseOrders: List<PurchaseOrder> = emptyList(),
+        val cashEntries: List<CashEntry> = emptyList(),
+        val itemDemands: List<ItemDemandRequest> = emptyList()
+    )
 
-    private fun billsCollection(userId: String) =
-        db.collection("users").document(userId).collection("bills")
+    private val mutex = Mutex()
+    @Volatile
+    private var loaded = false
 
-    private fun settingsDoc(userId: String) =
-        db.collection("users").document(userId).collection("settings").document("profile")
+    private val stateFlow = MutableStateFlow(LocalDatabaseState())
 
-    private fun khataCollection(userId: String) =
-        db.collection("users").document(userId).collection("khata")
+    private fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(20)
+    private fun nowTs(): Timestamp = Timestamp.now()
 
-    private fun khataEntriesCollection(userId: String, customerId: String) =
-        khataCollection(userId).document(customerId).collection("entries")
+    private suspend fun ensureLoaded() {
+        if (loaded) return
+        mutex.withLock {
+            ensureLoadedLocked()
+        }
+    }
 
-    private fun purchasesCollection(userId: String) =
-        db.collection("users").document(userId).collection("purchases")
-
-    private fun purchaseReturnsCollection(userId: String) =
-        db.collection("users").document(userId).collection("purchaseReturns")
-
-    private fun voiceShortcutsCollection(userId: String) =
-        db.collection("users").document(userId).collection("voiceShortcuts")
-
-    private fun purchaseOrdersCollection(userId: String) =
-        db.collection("users").document(userId).collection("purchaseOrders")
-
-    private fun cashEntriesCollection(userId: String) =
-        db.collection("users").document(userId).collection("cashEntries")
-
-    private fun itemDemandsCollection(userId: String) =
-        db.collection("users").document(userId).collection("itemDemands")
-
-    fun observeInventory(userId: String): Flow<List<InventoryItem>> =
-        inventoryCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    InventoryItem::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedBy { it.name.lowercase() }
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/inventory", userId)
-                throw error
-            }
-
-    fun observeBills(userId: String): Flow<List<Bill>> =
-        billsCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    Bill::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/bills", userId)
-                throw error
-            }
-
-    fun observeSettings(userId: String): Flow<BusinessSettings> =
-        settingsDoc(userId)
-            .snapshots()
-            .map { snapshot ->
-                if (snapshot.exists()) {
-                    snapshot.toObject(
-                        BusinessSettings::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ) ?: BusinessSettings(userId = userId)
-                } else {
-                    BusinessSettings(userId = userId)
+    private suspend fun ensureLoadedLocked() {
+        if (loaded) return
+        val restored = withContext(Dispatchers.IO) {
+            if (!dbFile.exists()) {
+                LocalDatabaseState()
+            } else {
+                try {
+                    val raw = dbFile.readText(Charsets.UTF_8)
+                    if (raw.isBlank()) LocalDatabaseState() else decodeState(JSONObject(raw))
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to read local DB, backing up corrupt file", e)
+                    runCatching {
+                        dbFile.copyTo(File(dbFile.parentFile, "$DB_FILE_NAME.bak"), overwrite = true)
+                    }
+                    LocalDatabaseState()
                 }
             }
-            .catch { error ->
-                logStreamError(error, OperationType.GET, "users/$userId/settings/profile", userId)
-                throw error
-            }
+        }
+        stateFlow.value = restored
+        loaded = true
+    }
 
-    fun observeKhataAccounts(userId: String): Flow<List<KhataAccount>> =
-        khataCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    KhataAccount::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedWith(
+    private suspend fun <T> mutate(transform: (LocalDatabaseState) -> Pair<LocalDatabaseState, T>): T =
+        mutex.withLock {
+            ensureLoadedLocked()
+            val (nextState, result) = transform(stateFlow.value)
+            withContext(Dispatchers.IO) {
+                writeAtomically(nextState)
+            }
+            stateFlow.value = nextState
+            result
+        }
+
+    private fun writeAtomically(state: LocalDatabaseState) {
+        val parent = dbFile.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val tmpFile = File(parent ?: dbFile.absoluteFile.parentFile, "${dbFile.name}.tmp")
+        val jsonText = encodeState(state).toString()
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(jsonText.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmpFile.renameTo(dbFile)) {
+            tmpFile.copyTo(dbFile, overwrite = true)
+            tmpFile.delete()
+        }
+    }
+
+    // ---- Reactive Streams ----
+
+    fun observeInventory(userId: String): Flow<List<InventoryItem>> = flow {
+        ensureLoaded()
+        emitAll(stateFlow.map { s -> s.inventory.sortedBy { it.name.lowercase() } })
+    }
+
+    fun observeBills(userId: String): Flow<List<Bill>> = flow {
+        ensureLoaded()
+        emitAll(stateFlow.map { s -> s.bills.sortedByDescending { it.createdAt ?: Timestamp(0, 0) } })
+    }
+
+    fun observeSettings(userId: String): Flow<BusinessSettings> = flow {
+        ensureLoaded()
+        emitAll(stateFlow.map { it.settings })
+    }
+
+    fun observeKhataAccounts(userId: String): Flow<List<KhataAccount>> = flow {
+        ensureLoaded()
+        emitAll(
+            stateFlow.map { s ->
+                s.khataAccounts.sortedWith(
                     compareByDescending<KhataAccount> { it.currentBalance }
                         .thenByDescending { it.lastActivityAt ?: Timestamp(0, 0) }
                 )
             }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/khata", userId)
-                throw error
-            }
-
-    fun observeKhataEntries(userId: String, customerId: String): Flow<List<KhataEntry>> =
-        khataEntriesCollection(userId, customerId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    KhataEntry::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/khata/$customerId/entries", userId)
-                throw error
-            }
-
-    fun observePurchases(userId: String): Flow<List<Purchase>> =
-        purchasesCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    Purchase::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/purchases", userId)
-                throw error
-            }
-
-    fun observePurchaseReturns(userId: String): Flow<List<PurchaseReturn>> =
-        purchaseReturnsCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    PurchaseReturn::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/purchaseReturns", userId)
-                throw error
-            }
-
-    fun observePurchaseOrders(userId: String): Flow<List<PurchaseOrder>> =
-        purchaseOrdersCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    PurchaseOrder::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/purchaseOrders", userId)
-                throw error
-            }
-
-    private fun logStreamError(
-        error: Throwable,
-        operationType: OperationType,
-        path: String,
-        expectedUid: String
-    ) {
-        val firestoreError = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) return
-        val toLog = firestoreError ?: (error as? Exception) ?: return
-        if (auth.currentUser?.uid == expectedUid) {
-            handleFirestoreError(toLog, operationType, path)
-        }
+        )
     }
+
+    fun observeKhataEntries(userId: String, customerId: String): Flow<List<KhataEntry>> = flow {
+        ensureLoaded()
+        emitAll(
+            stateFlow.map { s ->
+                (s.khataEntries[customerId] ?: emptyList())
+                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+            }
+        )
+    }
+
+    fun observePurchases(userId: String): Flow<List<Purchase>> = flow {
+        ensureLoaded()
+        emitAll(stateFlow.map { s -> s.purchases.sortedByDescending { it.createdAt ?: Timestamp(0, 0) } })
+    }
+
+    fun observePurchaseReturns(userId: String): Flow<List<PurchaseReturn>> = flow {
+        ensureLoaded()
+        emitAll(stateFlow.map { s -> s.purchaseReturns.sortedByDescending { it.createdAt ?: Timestamp(0, 0) } })
+    }
+
+    fun observePurchaseOrders(userId: String): Flow<List<PurchaseOrder>> = flow {
+        ensureLoaded()
+        emitAll(stateFlow.map { s -> s.purchaseOrders.sortedByDescending { it.createdAt ?: Timestamp(0, 0) } })
+    }
+
+    fun observeVoiceShortcuts(userId: String): Flow<List<VoiceShortcut>> = flow {
+        ensureLoaded()
+        emitAll(stateFlow.map { s -> s.voiceShortcuts.sortedBy { it.label.lowercase() } })
+    }
+
+    fun observeCashEntries(userId: String): Flow<List<CashEntry>> = flow {
+        ensureLoaded()
+        emitAll(stateFlow.map { s -> s.cashEntries.sortedByDescending { it.createdAt ?: Timestamp(0, 0) } })
+    }
+
+    fun observeItemDemands(userId: String): Flow<List<ItemDemandRequest>> = flow {
+        ensureLoaded()
+        emitAll(
+            stateFlow.map { s ->
+                s.itemDemands.sortedWith(
+                    compareByDescending<ItemDemandRequest> { it.demandPriority == DemandPriority.HIGH }
+                        .thenByDescending { (it.updatedAt ?: it.createdAt) ?: Timestamp(0, 0) }
+                )
+            }
+        )
+    }
+
+    // ---- Inventory Operations ----
 
     suspend fun saveInventoryItem(
         userId: String,
@@ -234,53 +238,43 @@ class LedgerRepository(
         }
 
         val isCreate = existingId.isNullOrBlank()
-        val path = if (isCreate) "users/$userId/inventory" else "users/$userId/inventory/$existingId"
-        return try {
-            val uid = requireUserId(userId)
-            val docRef = if (isCreate) {
-                inventoryCollection(uid).document()
-            } else {
-                inventoryCollection(uid).document(existingId)
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val nextInventory = if (isCreate) {
+                    state.inventory + InventoryItem(
+                        id = newId(),
+                        userId = LOCAL_USER_ID,
+                        name = cleanName,
+                        sku = cleanSku,
+                        category = cleanCategory,
+                        unitPrice = roundMoney(unitPrice),
+                        costPrice = roundMoney(costPrice),
+                        quantity = quantity,
+                        lowStockThreshold = lowStockThreshold,
+                        unit = cleanUnit,
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                } else {
+                    state.inventory.map { item ->
+                        if (item.id == existingId) {
+                            item.copy(
+                                name = cleanName,
+                                sku = cleanSku,
+                                category = cleanCategory,
+                                unitPrice = roundMoney(unitPrice),
+                                costPrice = roundMoney(costPrice),
+                                quantity = quantity,
+                                lowStockThreshold = lowStockThreshold,
+                                unit = cleanUnit,
+                                updatedAt = now
+                            )
+                        } else item
+                    }
+                }
+                state.copy(inventory = nextInventory) to Unit
             }
-            if (isCreate) {
-                val payload = mapOf(
-                    "userId" to uid,
-                    "name" to cleanName,
-                    "sku" to cleanSku,
-                    "category" to cleanCategory,
-                    "unitPrice" to roundMoney(unitPrice),
-                    "costPrice" to roundMoney(costPrice),
-                    "quantity" to quantity,
-                    "lowStockThreshold" to lowStockThreshold,
-                    "unit" to cleanUnit,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                docRef.set(payload).await()
-            } else {
-                val payload = mapOf(
-                    "name" to cleanName,
-                    "sku" to cleanSku,
-                    "category" to cleanCategory,
-                    "unitPrice" to roundMoney(unitPrice),
-                    "costPrice" to roundMoney(costPrice),
-                    "quantity" to quantity,
-                    "lowStockThreshold" to lowStockThreshold,
-                    "unit" to cleanUnit,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                docRef.update(payload).await()
-            }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(
-                e,
-                if (isCreate) OperationType.CREATE else OperationType.UPDATE,
-                path
-            )
-            Result.failure(e)
         }
     }
 
@@ -290,39 +284,27 @@ class LedgerRepository(
         newQuantity: Long
     ): Result<Unit> {
         val safeQty = max(0L, newQuantity)
-        val path = "users/$userId/inventory/$itemId"
-        return try {
-            val uid = requireUserId(userId)
+        return runSafe {
             require(itemId.isNotBlank()) { "Item ID is required." }
-            inventoryCollection(uid).document(itemId).update(
-                mapOf(
-                    "quantity" to safeQty,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+            mutate { state ->
+                val now = nowTs()
+                state.copy(
+                    inventory = state.inventory.map { item ->
+                        if (item.id == itemId) item.copy(quantity = safeQty, updatedAt = now) else item
+                    }
+                ) to Unit
+            }
         }
     }
 
-    suspend fun deleteInventoryItem(userId: String, itemId: String): Result<Unit> {
-        val path = "users/$userId/inventory/$itemId"
-        return try {
-            val uid = requireUserId(userId)
-            require(itemId.isNotBlank()) { "Item ID is required." }
-            inventoryCollection(uid).document(itemId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deleteInventoryItem(userId: String, itemId: String): Result<Unit> = runSafe {
+        require(itemId.isNotBlank()) { "Item ID is required." }
+        mutate { state ->
+            state.copy(inventory = state.inventory.filterNot { it.id == itemId }) to Unit
         }
     }
+
+    // ---- Billing Operations ----
 
     suspend fun createBill(
         userId: String,
@@ -379,169 +361,133 @@ class LedgerRepository(
             else -> status
         }
 
-        val seq = max(1L, currentSettings.nextInvoiceSeq)
-        val prefix = currentSettings.invoicePrefix.trim().ifEmpty { "INV" }.take(12)
-        val invoiceNumber = "$prefix-$seq"
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val liveSettings = state.settings
+                val seq = max(1L, liveSettings.nextInvoiceSeq)
+                val prefix = liveSettings.invoicePrefix.trim().ifEmpty { "INV" }.take(12)
+                val invoiceNumber = "$prefix-$seq"
+                val billId = newId()
 
-        val path = "users/$userId/bills"
-        return try {
-            val uid = requireUserId(userId)
-            val batch = db.batch()
-            val billRef = billsCollection(uid).document()
+                val postToKhata = recordToKhata && creditAmount > 0.005
+                var nextKhataAccounts = state.khataAccounts
+                var nextKhataEntries = state.khataEntries
+                var khataCustomerId = ""
 
-            val postToKhata = recordToKhata && creditAmount > 0.005
-            val khataRef = if (postToKhata) {
-                if (khataAccountSnapshot != null && khataAccountSnapshot.id.isNotBlank()) {
-                    khataCollection(uid).document(khataAccountSnapshot.id)
-                } else {
-                    khataCollection(uid).document()
-                }
-            } else null
+                if (postToKhata) {
+                    val existingAccount = khataAccountSnapshot?.id
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { id -> state.khataAccounts.firstOrNull { it.id == id } ?: khataAccountSnapshot }
+                    val targetId = existingAccount?.id?.takeIf { it.isNotBlank() } ?: newId()
+                    khataCustomerId = targetId
+                    val normalizedKey = normalizeKhataKey(cleanCustomer, cleanPhone).ifEmpty { "customer" }
+                    val newBalance = roundMoney((existingAccount?.currentBalance ?: 0.0) + creditAmount)
+                    val newTotalCredit = roundMoney((existingAccount?.totalCreditGiven ?: 0.0) + creditAmount)
 
-            val billPayload = mutableMapOf<String, Any>(
-                "userId" to uid,
-                "invoiceNumber" to invoiceNumber,
-                "customerName" to cleanCustomer,
-                "customerPhone" to cleanPhone,
-                "status" to effectiveStatus.name,
-                "items" to items.map { it.toMap() },
-                "subtotal" to subtotal,
-                "discountPercent" to clampedDiscountPct,
-                "discountAmount" to discountAmount,
-                "taxPercent" to clampedTaxPct,
-                "taxAmount" to taxAmount,
-                "total" to total,
-                "notes" to cleanNotes,
-                "paymentMode" to paymentMode.name,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (effectiveStatus == BillStatus.PAID) {
-                billPayload["paidAt"] = FieldValue.serverTimestamp()
-            }
-            if (postToKhata && khataRef != null) {
-                billPayload["amountPaid"] = safePaidNow
-                billPayload["creditAmount"] = creditAmount
-                billPayload["khataCustomerId"] = khataRef.id
-            }
-            batch.set(billRef, billPayload)
-
-            // Post credit to Khata account and append immutable ledger entry atomically
-            if (postToKhata && khataRef != null) {
-                val normalizedKey = normalizeKhataKey(cleanCustomer, cleanPhone).ifEmpty { "customer" }
-                val newBalance = roundMoney((khataAccountSnapshot?.currentBalance ?: 0.0) + creditAmount)
-                val newTotalCredit = roundMoney((khataAccountSnapshot?.totalCreditGiven ?: 0.0) + creditAmount)
-
-                if (khataAccountSnapshot != null && khataAccountSnapshot.id.isNotBlank()) {
-                    batch.update(
-                        khataRef,
-                        mapOf(
-                            "customerName" to cleanCustomer,
-                            "customerPhone" to cleanPhone.ifEmpty { khataAccountSnapshot.customerPhone },
-                            "normalizedKey" to normalizedKey,
-                            "currentBalance" to newBalance,
-                            "totalCreditGiven" to newTotalCredit,
-                            "lastActivityAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
+                    nextKhataAccounts = if (existingAccount != null && state.khataAccounts.any { it.id == targetId }) {
+                        state.khataAccounts.map { acct ->
+                            if (acct.id == targetId) {
+                                acct.copy(
+                                    customerName = cleanCustomer,
+                                    customerPhone = cleanPhone.ifEmpty { acct.customerPhone },
+                                    normalizedKey = normalizedKey,
+                                    currentBalance = newBalance,
+                                    totalCreditGiven = newTotalCredit,
+                                    lastActivityAt = now,
+                                    updatedAt = now
+                                )
+                            } else acct
+                        }
+                    } else {
+                        state.khataAccounts + KhataAccount(
+                            id = targetId,
+                            userId = LOCAL_USER_ID,
+                            customerName = cleanCustomer,
+                            customerPhone = cleanPhone,
+                            normalizedKey = normalizedKey,
+                            currentBalance = newBalance,
+                            totalCreditGiven = newTotalCredit,
+                            totalRepaid = existingAccount?.totalRepaid ?: 0.0,
+                            notes = existingAccount?.notes.orEmpty(),
+                            lastActivityAt = now,
+                            createdAt = existingAccount?.createdAt ?: now,
+                            updatedAt = now
                         )
-                    )
-                } else {
-                    batch.set(
-                        khataRef,
-                        mapOf(
-                            "userId" to uid,
-                            "customerName" to cleanCustomer,
-                            "customerPhone" to cleanPhone,
-                            "normalizedKey" to normalizedKey,
-                            "currentBalance" to newBalance,
-                            "totalCreditGiven" to newTotalCredit,
-                            "totalRepaid" to 0.0,
-                            "notes" to "",
-                            "lastActivityAt" to FieldValue.serverTimestamp(),
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
-
-                val entryNote = if (safePaidNow > 0.005) {
-                    "Bill $invoiceNumber (paid $safePaidNow now)".take(200)
-                } else {
-                    "Bill $invoiceNumber (full credit)".take(200)
-                }
-                val entryRef = khataEntriesCollection(uid, khataRef.id).document()
-                batch.set(
-                    entryRef,
-                    mapOf(
-                        "userId" to uid,
-                        "customerId" to khataRef.id,
-                        "type" to KhataEntryType.CREDIT.name,
-                        "amount" to creditAmount,
-                        "balanceAfter" to newBalance,
-                        "billId" to billRef.id,
-                        "invoiceNumber" to invoiceNumber,
-                        "note" to entryNote,
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                )
-            }
-
-            // Deduct stock atomically when saving a live bill (PENDING or PAID)
-            if (effectiveStatus != BillStatus.DRAFT) {
-                val inventoryById = inventorySnapshot.associateBy { it.id }
-                val qtySoldByItem = mutableMapOf<String, Long>()
-                items.forEach { line ->
-                    if (line.itemId.isNotBlank() && inventoryById.containsKey(line.itemId)) {
-                        qtySoldByItem[line.itemId] = (qtySoldByItem[line.itemId] ?: 0L) + line.quantity
                     }
-                }
-                qtySoldByItem.forEach { (itemId, soldQty) ->
-                    val existing = inventoryById[itemId] ?: return@forEach
-                    val updatedQty = max(0L, existing.quantity - soldQty)
-                    batch.update(
-                        inventoryCollection(uid).document(itemId),
-                        mapOf(
-                            "quantity" to updatedQty,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
-            }
 
-            // Advance invoice sequence
-            val sRef = settingsDoc(uid)
-            if (settingsExistsInDb) {
-                batch.update(
-                    sRef,
-                    mapOf(
-                        "nextInvoiceSeq" to (seq + 1L),
-                        "updatedAt" to FieldValue.serverTimestamp()
+                    val entryNote = if (safePaidNow > 0.005) {
+                        "Bill $invoiceNumber (paid $safePaidNow now)".take(200)
+                    } else {
+                        "Bill $invoiceNumber (full credit)".take(200)
+                    }
+                    val entry = KhataEntry(
+                        id = newId(),
+                        userId = LOCAL_USER_ID,
+                        customerId = targetId,
+                        type = KhataEntryType.CREDIT.name,
+                        amount = creditAmount,
+                        balanceAfter = newBalance,
+                        billId = billId,
+                        invoiceNumber = invoiceNumber,
+                        note = entryNote,
+                        paymentMode = paymentMode.name,
+                        createdAt = now
                     )
-                )
-            } else {
-                batch.set(
-                    sRef,
-                    mapOf(
-                        "userId" to uid,
-                        "businessName" to currentSettings.businessName.trim().ifEmpty { "My Store" }.take(100),
-                        "currencySymbol" to currentSettings.currencySymbol.trim().ifEmpty { "$" }.take(5),
-                        "defaultTaxRate" to currentSettings.defaultTaxRate.coerceIn(0.0, 100.0),
-                        "invoicePrefix" to prefix,
-                        "nextInvoiceSeq" to (seq + 1L),
-                        "upiId" to currentSettings.upiId.trim().take(100),
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-            }
+                    nextKhataEntries = nextKhataEntries + (targetId to ((nextKhataEntries[targetId] ?: emptyList()) + entry))
+                }
 
-            batch.commit().await()
-            Result.success(invoiceNumber)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
+                val newBill = Bill(
+                    id = billId,
+                    userId = LOCAL_USER_ID,
+                    invoiceNumber = invoiceNumber,
+                    customerName = cleanCustomer,
+                    customerPhone = cleanPhone,
+                    status = effectiveStatus.name,
+                    items = items,
+                    subtotal = subtotal,
+                    discountPercent = clampedDiscountPct,
+                    discountAmount = discountAmount,
+                    taxPercent = clampedTaxPct,
+                    taxAmount = taxAmount,
+                    total = total,
+                    notes = cleanNotes,
+                    amountPaid = if (postToKhata) safePaidNow else 0.0,
+                    creditAmount = if (postToKhata) creditAmount else 0.0,
+                    khataCustomerId = khataCustomerId,
+                    paymentMode = paymentMode.name,
+                    paidAt = if (effectiveStatus == BillStatus.PAID) now else null,
+                    createdAt = now,
+                    updatedAt = now
+                )
+
+                val nextInventory = if (effectiveStatus != BillStatus.DRAFT) {
+                    applyStockDeduction(state.inventory, items, now)
+                } else {
+                    state.inventory
+                }
+
+                val nextSettings = liveSettings.copy(
+                    id = liveSettings.id.ifBlank { "profile" },
+                    userId = LOCAL_USER_ID,
+                    businessName = liveSettings.businessName.trim().ifEmpty { "My Store" }.take(100),
+                    currencySymbol = liveSettings.currencySymbol.trim().ifEmpty { "$" }.take(5),
+                    defaultTaxRate = liveSettings.defaultTaxRate.coerceIn(0.0, 100.0),
+                    invoicePrefix = prefix,
+                    nextInvoiceSeq = seq + 1L,
+                    upiId = liveSettings.upiId.trim().take(100),
+                    createdAt = liveSettings.createdAt ?: now,
+                    updatedAt = now
+                )
+
+                state.copy(
+                    inventory = nextInventory,
+                    bills = state.bills + newBill,
+                    khataAccounts = nextKhataAccounts,
+                    khataEntries = nextKhataEntries,
+                    settings = nextSettings
+                ) to invoiceNumber
+            }
         }
     }
 
@@ -550,28 +496,22 @@ class LedgerRepository(
         billId: String,
         newStatus: BillStatus,
         paymentMode: PaymentMode? = null
-    ): Result<Unit> {
-        val path = "users/$userId/bills/$billId"
-        return try {
-            val uid = requireUserId(userId)
-            require(billId.isNotBlank()) { "Bill ID is required." }
-            val updates = mutableMapOf<String, Any>(
-                "status" to newStatus.name,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (paymentMode != null) {
-                updates["paymentMode"] = paymentMode.name
-            }
-            if (newStatus == BillStatus.PAID) {
-                updates["paidAt"] = FieldValue.serverTimestamp()
-            }
-            billsCollection(uid).document(billId).update(updates).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+    ): Result<Unit> = runSafe {
+        require(billId.isNotBlank()) { "Bill ID is required." }
+        mutate { state ->
+            val now = nowTs()
+            state.copy(
+                bills = state.bills.map { bill ->
+                    if (bill.id == billId) {
+                        bill.copy(
+                            status = newStatus.name,
+                            paymentMode = paymentMode?.name ?: bill.paymentMode,
+                            paidAt = if (newStatus == BillStatus.PAID) now else bill.paidAt,
+                            updatedAt = now
+                        )
+                    } else bill
+                }
+            ) to Unit
         }
     }
 
@@ -581,10 +521,6 @@ class LedgerRepository(
         val isUpdate: Boolean
     )
 
-    /**
-     * Parks a new bill as a cloud-synced DRAFT (never deducts inventory stock) or updates an
-     * existing held DRAFT bill in place without duplicating it or bumping nextInvoiceSeq.
-     */
     suspend fun saveOrUpdateHeldBill(
         userId: String,
         currentSettings: BusinessSettings,
@@ -631,111 +567,84 @@ class LedgerRepository(
         val total = roundMoney(taxableAmount + taxAmount)
 
         val isUpdate = !existingBillId.isNullOrBlank()
-        val path = if (isUpdate) "users/$userId/bills/$existingBillId" else "users/$userId/bills"
-        return try {
-            val uid = requireUserId(userId)
-            if (isUpdate && existingBillId != null) {
-                val updates = mapOf<String, Any>(
-                    "customerName" to cleanCustomer,
-                    "customerPhone" to cleanPhone,
-                    "status" to BillStatus.DRAFT.name,
-                    "holdTag" to cleanTag,
-                    "items" to items.map { it.toMap() },
-                    "subtotal" to subtotal,
-                    "discountPercent" to clampedDiscountPct,
-                    "discountAmount" to discountAmount,
-                    "taxPercent" to clampedTaxPct,
-                    "taxAmount" to taxAmount,
-                    "total" to total,
-                    "notes" to cleanNotes,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                billsCollection(uid).document(existingBillId).update(updates).await()
-                Result.success(
-                    SavedHeldBillRef(
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                if (isUpdate && existingBillId != null) {
+                    val nextBills = state.bills.map { bill ->
+                        if (bill.id == existingBillId) {
+                            bill.copy(
+                                customerName = cleanCustomer,
+                                customerPhone = cleanPhone,
+                                status = BillStatus.DRAFT.name,
+                                holdTag = cleanTag,
+                                items = items,
+                                subtotal = subtotal,
+                                discountPercent = clampedDiscountPct,
+                                discountAmount = discountAmount,
+                                taxPercent = clampedTaxPct,
+                                taxAmount = taxAmount,
+                                total = total,
+                                notes = cleanNotes,
+                                updatedAt = now
+                            )
+                        } else bill
+                    }
+                    state.copy(bills = nextBills) to SavedHeldBillRef(
                         billId = existingBillId,
                         invoiceNumber = existingInvoiceNumber.orEmpty(),
                         isUpdate = true
                     )
-                )
-            } else {
-                val seq = max(1L, currentSettings.nextInvoiceSeq)
-                val prefix = currentSettings.invoicePrefix.trim().ifEmpty { "INV" }.take(12)
-                val invoiceNumber = "$prefix-$seq"
-
-                val batch = db.batch()
-                val billRef = billsCollection(uid).document()
-                val payload = mapOf<String, Any>(
-                    "userId" to uid,
-                    "invoiceNumber" to invoiceNumber,
-                    "customerName" to cleanCustomer,
-                    "customerPhone" to cleanPhone,
-                    "status" to BillStatus.DRAFT.name,
-                    "holdTag" to cleanTag,
-                    "items" to items.map { it.toMap() },
-                    "subtotal" to subtotal,
-                    "discountPercent" to clampedDiscountPct,
-                    "discountAmount" to discountAmount,
-                    "taxPercent" to clampedTaxPct,
-                    "taxAmount" to taxAmount,
-                    "total" to total,
-                    "notes" to cleanNotes,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                batch.set(billRef, payload)
-
-                val sRef = settingsDoc(uid)
-                if (settingsExistsInDb) {
-                    batch.update(
-                        sRef,
-                        mapOf(
-                            "nextInvoiceSeq" to (seq + 1L),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
                 } else {
-                    batch.set(
-                        sRef,
-                        mapOf(
-                            "userId" to uid,
-                            "businessName" to currentSettings.businessName.trim().ifEmpty { "My Store" }.take(100),
-                            "currencySymbol" to currentSettings.currencySymbol.trim().ifEmpty { "$" }.take(5),
-                            "defaultTaxRate" to currentSettings.defaultTaxRate.coerceIn(0.0, 100.0),
-                            "invoicePrefix" to prefix,
-                            "nextInvoiceSeq" to (seq + 1L),
-                            "upiId" to currentSettings.upiId.trim().take(100),
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+                    val liveSettings = state.settings
+                    val seq = max(1L, liveSettings.nextInvoiceSeq)
+                    val prefix = liveSettings.invoicePrefix.trim().ifEmpty { "INV" }.take(12)
+                    val invoiceNumber = "$prefix-$seq"
+                    val billId = newId()
+                    val newBill = Bill(
+                        id = billId,
+                        userId = LOCAL_USER_ID,
+                        invoiceNumber = invoiceNumber,
+                        customerName = cleanCustomer,
+                        customerPhone = cleanPhone,
+                        status = BillStatus.DRAFT.name,
+                        holdTag = cleanTag,
+                        items = items,
+                        subtotal = subtotal,
+                        discountPercent = clampedDiscountPct,
+                        discountAmount = discountAmount,
+                        taxPercent = clampedTaxPct,
+                        taxAmount = taxAmount,
+                        total = total,
+                        notes = cleanNotes,
+                        createdAt = now,
+                        updatedAt = now
                     )
-                }
-
-                batch.commit().await()
-                Result.success(
-                    SavedHeldBillRef(
-                        billId = billRef.id,
+                    val nextSettings = liveSettings.copy(
+                        id = liveSettings.id.ifBlank { "profile" },
+                        userId = LOCAL_USER_ID,
+                        businessName = liveSettings.businessName.trim().ifEmpty { "My Store" }.take(100),
+                        currencySymbol = liveSettings.currencySymbol.trim().ifEmpty { "$" }.take(5),
+                        defaultTaxRate = liveSettings.defaultTaxRate.coerceIn(0.0, 100.0),
+                        invoicePrefix = prefix,
+                        nextInvoiceSeq = seq + 1L,
+                        upiId = liveSettings.upiId.trim().take(100),
+                        createdAt = liveSettings.createdAt ?: now,
+                        updatedAt = now
+                    )
+                    state.copy(
+                        bills = state.bills + newBill,
+                        settings = nextSettings
+                    ) to SavedHeldBillRef(
+                        billId = billId,
                         invoiceNumber = invoiceNumber,
                         isUpdate = false
                     )
-                )
+                }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(
-                e,
-                if (isUpdate) OperationType.UPDATE else OperationType.CREATE,
-                path
-            )
-            Result.failure(e)
         }
     }
 
-    /**
-     * Atomically finalizes a held DRAFT bill into PAID or PENDING (or Khata credit):
-     * updates bill amounts/status, clears holdTag, deducts linked inventory stock, and posts Khata entry.
-     */
     suspend fun finalizeHeldBill(
         userId: String,
         billId: String,
@@ -786,133 +695,110 @@ class LedgerRepository(
             else -> targetStatus
         }
 
-        val path = "users/$userId/bills/$billId"
-        return try {
-            val uid = requireUserId(userId)
-            val batch = db.batch()
-            val billRef = billsCollection(uid).document(billId)
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val postToKhata = recordToKhata && creditAmount > 0.005
+                var nextKhataAccounts = state.khataAccounts
+                var nextKhataEntries = state.khataEntries
+                var khataCustomerId = ""
 
-            val postToKhata = recordToKhata && creditAmount > 0.005
-            val khataRef = if (postToKhata) {
-                if (khataAccountSnapshot != null && khataAccountSnapshot.id.isNotBlank()) {
-                    khataCollection(uid).document(khataAccountSnapshot.id)
-                } else {
-                    khataCollection(uid).document()
-                }
-            } else null
+                if (postToKhata) {
+                    val existingAccount = khataAccountSnapshot?.id
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { id -> state.khataAccounts.firstOrNull { it.id == id } ?: khataAccountSnapshot }
+                    val targetId = existingAccount?.id?.takeIf { it.isNotBlank() } ?: newId()
+                    khataCustomerId = targetId
+                    val normalizedKey = normalizeKhataKey(cleanCustomer, cleanPhone).ifEmpty { "customer" }
+                    val newBalance = roundMoney((existingAccount?.currentBalance ?: 0.0) + creditAmount)
+                    val newTotalCredit = roundMoney((existingAccount?.totalCreditGiven ?: 0.0) + creditAmount)
 
-            val updates = mutableMapOf<String, Any>(
-                "customerName" to cleanCustomer,
-                "customerPhone" to cleanPhone,
-                "status" to effectiveStatus.name,
-                "holdTag" to "",
-                "items" to items.map { it.toMap() },
-                "subtotal" to subtotal,
-                "discountPercent" to clampedDiscountPct,
-                "discountAmount" to discountAmount,
-                "taxPercent" to clampedTaxPct,
-                "taxAmount" to taxAmount,
-                "total" to total,
-                "notes" to cleanNotes,
-                "paymentMode" to paymentMode.name,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (effectiveStatus == BillStatus.PAID) {
-                updates["paidAt"] = FieldValue.serverTimestamp()
-            }
-            if (postToKhata && khataRef != null) {
-                updates["amountPaid"] = safePaidNow
-                updates["creditAmount"] = creditAmount
-                updates["khataCustomerId"] = khataRef.id
-            }
-            batch.update(billRef, updates)
-
-            if (postToKhata && khataRef != null) {
-                val normalizedKey = normalizeKhataKey(cleanCustomer, cleanPhone).ifEmpty { "customer" }
-                val newBalance = roundMoney((khataAccountSnapshot?.currentBalance ?: 0.0) + creditAmount)
-                val newTotalCredit = roundMoney((khataAccountSnapshot?.totalCreditGiven ?: 0.0) + creditAmount)
-
-                if (khataAccountSnapshot != null && khataAccountSnapshot.id.isNotBlank()) {
-                    batch.update(
-                        khataRef,
-                        mapOf(
-                            "customerName" to cleanCustomer,
-                            "customerPhone" to cleanPhone.ifEmpty { khataAccountSnapshot.customerPhone },
-                            "normalizedKey" to normalizedKey,
-                            "currentBalance" to newBalance,
-                            "totalCreditGiven" to newTotalCredit,
-                            "lastActivityAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
+                    nextKhataAccounts = if (existingAccount != null && state.khataAccounts.any { it.id == targetId }) {
+                        state.khataAccounts.map { acct ->
+                            if (acct.id == targetId) {
+                                acct.copy(
+                                    customerName = cleanCustomer,
+                                    customerPhone = cleanPhone.ifEmpty { acct.customerPhone },
+                                    normalizedKey = normalizedKey,
+                                    currentBalance = newBalance,
+                                    totalCreditGiven = newTotalCredit,
+                                    lastActivityAt = now,
+                                    updatedAt = now
+                                )
+                            } else acct
+                        }
+                    } else {
+                        state.khataAccounts + KhataAccount(
+                            id = targetId,
+                            userId = LOCAL_USER_ID,
+                            customerName = cleanCustomer,
+                            customerPhone = cleanPhone,
+                            normalizedKey = normalizedKey,
+                            currentBalance = newBalance,
+                            totalCreditGiven = newTotalCredit,
+                            totalRepaid = existingAccount?.totalRepaid ?: 0.0,
+                            notes = existingAccount?.notes.orEmpty(),
+                            lastActivityAt = now,
+                            createdAt = existingAccount?.createdAt ?: now,
+                            updatedAt = now
                         )
+                    }
+
+                    val entryNote = if (safePaidNow > 0.005) {
+                        "Bill $invoiceNumber (paid $safePaidNow now)".take(200)
+                    } else {
+                        "Bill $invoiceNumber (full credit)".take(200)
+                    }
+                    val entry = KhataEntry(
+                        id = newId(),
+                        userId = LOCAL_USER_ID,
+                        customerId = targetId,
+                        type = KhataEntryType.CREDIT.name,
+                        amount = creditAmount,
+                        balanceAfter = newBalance,
+                        billId = billId,
+                        invoiceNumber = invoiceNumber,
+                        note = entryNote,
+                        paymentMode = paymentMode.name,
+                        createdAt = now
                     )
-                } else {
-                    batch.set(
-                        khataRef,
-                        mapOf(
-                            "userId" to uid,
-                            "customerName" to cleanCustomer,
-                            "customerPhone" to cleanPhone,
-                            "normalizedKey" to normalizedKey,
-                            "currentBalance" to newBalance,
-                            "totalCreditGiven" to newTotalCredit,
-                            "totalRepaid" to 0.0,
-                            "notes" to "",
-                            "lastActivityAt" to FieldValue.serverTimestamp(),
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
+                    nextKhataEntries = nextKhataEntries + (targetId to ((nextKhataEntries[targetId] ?: emptyList()) + entry))
+                }
+
+                val nextBills = state.bills.map { bill ->
+                    if (bill.id == billId) {
+                        bill.copy(
+                            customerName = cleanCustomer,
+                            customerPhone = cleanPhone,
+                            status = effectiveStatus.name,
+                            holdTag = "",
+                            items = items,
+                            subtotal = subtotal,
+                            discountPercent = clampedDiscountPct,
+                            discountAmount = discountAmount,
+                            taxPercent = clampedTaxPct,
+                            taxAmount = taxAmount,
+                            total = total,
+                            notes = cleanNotes,
+                            amountPaid = if (postToKhata) safePaidNow else bill.amountPaid,
+                            creditAmount = if (postToKhata) creditAmount else bill.creditAmount,
+                            khataCustomerId = if (postToKhata) khataCustomerId else bill.khataCustomerId,
+                            paymentMode = paymentMode.name,
+                            paidAt = if (effectiveStatus == BillStatus.PAID) now else bill.paidAt,
+                            updatedAt = now
                         )
-                    )
+                    } else bill
                 }
 
-                val entryNote = if (safePaidNow > 0.005) {
-                    "Bill $invoiceNumber (paid $safePaidNow now)".take(200)
-                } else {
-                    "Bill $invoiceNumber (full credit)".take(200)
-                }
-                val entryRef = khataEntriesCollection(uid, khataRef.id).document()
-                batch.set(
-                    entryRef,
-                    mapOf(
-                        "userId" to uid,
-                        "customerId" to khataRef.id,
-                        "type" to KhataEntryType.CREDIT.name,
-                        "amount" to creditAmount,
-                        "balanceAfter" to newBalance,
-                        "billId" to billId,
-                        "invoiceNumber" to invoiceNumber,
-                        "note" to entryNote,
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                )
-            }
+                val nextInventory = applyStockDeduction(state.inventory, items, now)
 
-            // Deduct stock now that the held bill is finalized
-            val inventoryById = inventorySnapshot.associateBy { it.id }
-            val qtySoldByItem = mutableMapOf<String, Long>()
-            items.forEach { line ->
-                if (line.itemId.isNotBlank() && inventoryById.containsKey(line.itemId)) {
-                    qtySoldByItem[line.itemId] = (qtySoldByItem[line.itemId] ?: 0L) + line.quantity
-                }
+                state.copy(
+                    bills = nextBills,
+                    inventory = nextInventory,
+                    khataAccounts = nextKhataAccounts,
+                    khataEntries = nextKhataEntries
+                ) to invoiceNumber
             }
-            qtySoldByItem.forEach { (itemId, soldQty) ->
-                val existing = inventoryById[itemId] ?: return@forEach
-                val updatedQty = max(0L, existing.quantity - soldQty)
-                batch.update(
-                    inventoryCollection(uid).document(itemId),
-                    mapOf(
-                        "quantity" to updatedQty,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-            }
-
-            batch.commit().await()
-            Result.success(invoiceNumber)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
         }
     }
 
@@ -925,39 +811,27 @@ class LedgerRepository(
         if (cleanNotes.length > 300) {
             return Result.failure(IllegalArgumentException("Notes must be 300 characters or fewer."))
         }
-        val path = "users/$userId/bills/$billId"
-        return try {
-            val uid = requireUserId(userId)
+        return runSafe {
             require(billId.isNotBlank()) { "Bill ID is required." }
-            billsCollection(uid).document(billId).update(
-                mapOf(
-                    "notes" to cleanNotes,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+            mutate { state ->
+                val now = nowTs()
+                state.copy(
+                    bills = state.bills.map { bill ->
+                        if (bill.id == billId) bill.copy(notes = cleanNotes, updatedAt = now) else bill
+                    }
+                ) to Unit
+            }
         }
     }
 
-    suspend fun deleteBill(userId: String, billId: String): Result<Unit> {
-        val path = "users/$userId/bills/$billId"
-        return try {
-            val uid = requireUserId(userId)
-            require(billId.isNotBlank()) { "Bill ID is required." }
-            billsCollection(uid).document(billId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deleteBill(userId: String, billId: String): Result<Unit> = runSafe {
+        require(billId.isNotBlank()) { "Bill ID is required." }
+        mutate { state ->
+            state.copy(bills = state.bills.filterNot { it.id == billId }) to Unit
         }
     }
+
+    // ---- Settings Operations ----
 
     suspend fun saveSettings(
         userId: String,
@@ -985,47 +859,25 @@ class LedgerRepository(
         if (cleanUpi.length > 100) {
             return Result.failure(IllegalArgumentException("UPI ID must be 100 characters or fewer."))
         }
-        val path = "users/$userId/settings/profile"
-        return try {
-            val uid = requireUserId(userId)
-            val ref = settingsDoc(uid)
-            if (existsInDb) {
-                ref.update(
-                    mapOf(
-                        "businessName" to cleanName,
-                        "currencySymbol" to cleanCurrency,
-                        "defaultTaxRate" to defaultTaxRate.coerceIn(0.0, 100.0),
-                        "invoicePrefix" to cleanPrefix,
-                        "nextInvoiceSeq" to max(1L, nextInvoiceSeq),
-                        "upiId" to cleanUpi,
-                        "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val cur = state.settings
+                state.copy(
+                    settings = cur.copy(
+                        id = cur.id.ifBlank { "profile" },
+                        userId = LOCAL_USER_ID,
+                        businessName = cleanName,
+                        currencySymbol = cleanCurrency,
+                        defaultTaxRate = defaultTaxRate.coerceIn(0.0, 100.0),
+                        invoicePrefix = cleanPrefix,
+                        nextInvoiceSeq = max(1L, nextInvoiceSeq),
+                        upiId = cleanUpi,
+                        createdAt = cur.createdAt ?: now,
+                        updatedAt = now
                     )
-                ).await()
-            } else {
-                ref.set(
-                    mapOf(
-                        "userId" to uid,
-                        "businessName" to cleanName,
-                        "currencySymbol" to cleanCurrency,
-                        "defaultTaxRate" to defaultTaxRate.coerceIn(0.0, 100.0),
-                        "invoicePrefix" to cleanPrefix,
-                        "nextInvoiceSeq" to max(1L, nextInvoiceSeq),
-                        "upiId" to cleanUpi,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                ) to Unit
             }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(
-                e,
-                if (existsInDb) OperationType.UPDATE else OperationType.CREATE,
-                path
-            )
-            Result.failure(e)
         }
     }
 
@@ -1059,51 +911,30 @@ class LedgerRepository(
         if (cleanFooter.length > 200) {
             return Result.failure(IllegalArgumentException("Footer note must be 200 characters or fewer."))
         }
-        val path = "users/$userId/settings/profile"
-        return try {
-            val uid = requireUserId(userId)
-            val ref = settingsDoc(uid)
-            if (existsInDb) {
-                ref.update(
-                    mapOf(
-                        "receiptPhone" to cleanPhone,
-                        "receiptAddress" to cleanAddress,
-                        "receiptGstin" to cleanGstin,
-                        "receiptHeaderNote" to cleanHeader,
-                        "receiptFooterNote" to cleanFooter,
-                        "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val cur = state.settings
+                state.copy(
+                    settings = cur.copy(
+                        id = cur.id.ifBlank { "profile" },
+                        userId = LOCAL_USER_ID,
+                        businessName = cur.businessName.trim().ifEmpty { "My Store" }.take(100),
+                        currencySymbol = cur.currencySymbol.trim().ifEmpty { "$" }.take(5),
+                        defaultTaxRate = cur.defaultTaxRate.coerceIn(0.0, 100.0),
+                        invoicePrefix = cur.invoicePrefix.trim().ifEmpty { "INV" }.uppercase().take(12),
+                        nextInvoiceSeq = max(1L, cur.nextInvoiceSeq),
+                        upiId = cur.upiId.trim().take(100),
+                        receiptPhone = cleanPhone,
+                        receiptAddress = cleanAddress,
+                        receiptGstin = cleanGstin,
+                        receiptHeaderNote = cleanHeader,
+                        receiptFooterNote = cleanFooter,
+                        createdAt = cur.createdAt ?: now,
+                        updatedAt = now
                     )
-                ).await()
-            } else {
-                ref.set(
-                    mapOf(
-                        "userId" to uid,
-                        "businessName" to currentSettings.businessName.trim().ifEmpty { "My Store" }.take(100),
-                        "currencySymbol" to currentSettings.currencySymbol.trim().ifEmpty { "$" }.take(5),
-                        "defaultTaxRate" to currentSettings.defaultTaxRate.coerceIn(0.0, 100.0),
-                        "invoicePrefix" to currentSettings.invoicePrefix.trim().ifEmpty { "INV" }.uppercase().take(12),
-                        "nextInvoiceSeq" to max(1L, currentSettings.nextInvoiceSeq),
-                        "upiId" to currentSettings.upiId.trim().take(100),
-                        "receiptPhone" to cleanPhone,
-                        "receiptAddress" to cleanAddress,
-                        "receiptGstin" to cleanGstin,
-                        "receiptHeaderNote" to cleanHeader,
-                        "receiptFooterNote" to cleanFooter,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                ) to Unit
             }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(
-                e,
-                if (existsInDb) OperationType.UPDATE else OperationType.CREATE,
-                path
-            )
-            Result.failure(e)
         }
     }
 
@@ -1131,65 +962,62 @@ class LedgerRepository(
         }
         val safeOpening = roundMoney(openingCredit.coerceAtLeast(0.0))
         val isCreate = existingId.isNullOrBlank()
-        val path = if (isCreate) "users/$userId/khata" else "users/$userId/khata/$existingId"
 
-        return try {
-            val uid = requireUserId(userId)
-            val normalizedKey = normalizeKhataKey(cleanName, cleanPhone).ifEmpty { "customer" }
-            if (isCreate) {
-                val batch = db.batch()
-                val docRef = khataCollection(uid).document()
-                batch.set(
-                    docRef,
-                    mapOf(
-                        "userId" to uid,
-                        "customerName" to cleanName,
-                        "customerPhone" to cleanPhone,
-                        "normalizedKey" to normalizedKey,
-                        "currentBalance" to safeOpening,
-                        "totalCreditGiven" to safeOpening,
-                        "totalRepaid" to 0.0,
-                        "notes" to cleanNotes,
-                        "lastActivityAt" to FieldValue.serverTimestamp(),
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val normalizedKey = normalizeKhataKey(cleanName, cleanPhone).ifEmpty { "customer" }
+                if (isCreate) {
+                    val targetId = newId()
+                    val acct = KhataAccount(
+                        id = targetId,
+                        userId = LOCAL_USER_ID,
+                        customerName = cleanName,
+                        customerPhone = cleanPhone,
+                        normalizedKey = normalizedKey,
+                        currentBalance = safeOpening,
+                        totalCreditGiven = safeOpening,
+                        totalRepaid = 0.0,
+                        notes = cleanNotes,
+                        lastActivityAt = now,
+                        createdAt = now,
+                        updatedAt = now
                     )
-                )
-                if (safeOpening > 0.005) {
-                    val entryRef = khataEntriesCollection(uid, docRef.id).document()
-                    batch.set(
-                        entryRef,
-                        mapOf(
-                            "userId" to uid,
-                            "customerId" to docRef.id,
-                            "type" to KhataEntryType.CREDIT.name,
-                            "amount" to safeOpening,
-                            "balanceAfter" to safeOpening,
-                            "billId" to "",
-                            "invoiceNumber" to "",
-                            "note" to "Opening Khata balance",
-                            "createdAt" to FieldValue.serverTimestamp()
+                    val nextEntries = if (safeOpening > 0.005) {
+                        val openingEntry = KhataEntry(
+                            id = newId(),
+                            userId = LOCAL_USER_ID,
+                            customerId = targetId,
+                            type = KhataEntryType.CREDIT.name,
+                            amount = safeOpening,
+                            balanceAfter = safeOpening,
+                            note = "Opening Khata balance",
+                            createdAt = now
                         )
-                    )
+                        state.khataEntries + (targetId to listOf(openingEntry))
+                    } else {
+                        state.khataEntries
+                    }
+                    state.copy(
+                        khataAccounts = state.khataAccounts + acct,
+                        khataEntries = nextEntries
+                    ) to Unit
+                } else {
+                    state.copy(
+                        khataAccounts = state.khataAccounts.map { acct ->
+                            if (acct.id == existingId) {
+                                acct.copy(
+                                    customerName = cleanName,
+                                    customerPhone = cleanPhone,
+                                    normalizedKey = normalizedKey,
+                                    notes = cleanNotes,
+                                    updatedAt = now
+                                )
+                            } else acct
+                        }
+                    ) to Unit
                 }
-                batch.commit().await()
-            } else {
-                khataCollection(uid).document(existingId).update(
-                    mapOf(
-                        "customerName" to cleanName,
-                        "customerPhone" to cleanPhone,
-                        "normalizedKey" to normalizedKey,
-                        "notes" to cleanNotes,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
             }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, if (isCreate) OperationType.CREATE else OperationType.UPDATE, path)
-            Result.failure(e)
         }
     }
 
@@ -1205,56 +1033,46 @@ class LedgerRepository(
         if (cleanAmount <= 0.0) {
             return Result.failure(IllegalArgumentException("Enter a payment amount greater than zero."))
         }
-        if (cleanAmount > account.currentBalance + 0.01) {
-            return Result.failure(IllegalArgumentException("Payment cannot exceed the current balance due."))
-        }
         val cleanNote = note.trim().take(200)
-        val path = "users/$userId/khata/${account.id}"
 
-        return try {
-            val uid = requireUserId(userId)
-            val newBalance = roundMoney(max(0.0, account.currentBalance - cleanAmount))
-            val newTotalRepaid = roundMoney(account.totalRepaid + cleanAmount)
-            val entryType = if (isSettlement || newBalance <= 0.005) {
-                KhataEntryType.SETTLEMENT
-            } else {
-                KhataEntryType.PAYMENT
+        return runSafe {
+            mutate { state ->
+                val live = state.khataAccounts.firstOrNull { it.id == account.id } ?: account
+                require(cleanAmount <= live.currentBalance + 0.01) {
+                    "Payment cannot exceed the current balance due."
+                }
+                val now = nowTs()
+                val newBalance = roundMoney(max(0.0, live.currentBalance - cleanAmount))
+                val newTotalRepaid = roundMoney(live.totalRepaid + cleanAmount)
+                val entryType = if (isSettlement || newBalance <= 0.005) {
+                    KhataEntryType.SETTLEMENT
+                } else {
+                    KhataEntryType.PAYMENT
+                }
+                val nextAccounts = state.khataAccounts.map { acct ->
+                    if (acct.id == live.id) {
+                        acct.copy(
+                            currentBalance = newBalance,
+                            totalRepaid = newTotalRepaid,
+                            lastActivityAt = now,
+                            updatedAt = now
+                        )
+                    } else acct
+                }
+                val entry = KhataEntry(
+                    id = newId(),
+                    userId = LOCAL_USER_ID,
+                    customerId = live.id,
+                    type = entryType.name,
+                    amount = cleanAmount,
+                    balanceAfter = newBalance,
+                    note = cleanNote.ifEmpty { entryType.label },
+                    paymentMode = paymentMode.name,
+                    createdAt = now
+                )
+                val nextEntries = state.khataEntries + (live.id to ((state.khataEntries[live.id] ?: emptyList()) + entry))
+                state.copy(khataAccounts = nextAccounts, khataEntries = nextEntries) to newBalance
             }
-
-            val batch = db.batch()
-            val custRef = khataCollection(uid).document(account.id)
-            batch.update(
-                custRef,
-                mapOf(
-                    "currentBalance" to newBalance,
-                    "totalRepaid" to newTotalRepaid,
-                    "lastActivityAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            val entryRef = khataEntriesCollection(uid, account.id).document()
-            batch.set(
-                entryRef,
-                mapOf(
-                    "userId" to uid,
-                    "customerId" to account.id,
-                    "type" to entryType.name,
-                    "amount" to cleanAmount,
-                    "balanceAfter" to newBalance,
-                    "billId" to "",
-                    "invoiceNumber" to "",
-                    "note" to cleanNote.ifEmpty { entryType.label },
-                    "paymentMode" to paymentMode.name,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.commit().await()
-            Result.success(newBalance)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
         }
     }
 
@@ -1269,65 +1087,46 @@ class LedgerRepository(
             return Result.failure(IllegalArgumentException("Enter a credit amount greater than zero."))
         }
         val cleanNote = note.trim().take(200)
-        val path = "users/$userId/khata/${account.id}"
 
-        return try {
-            val uid = requireUserId(userId)
-            val newBalance = roundMoney(account.currentBalance + cleanAmount)
-            val newTotalCredit = roundMoney(account.totalCreditGiven + cleanAmount)
-
-            val batch = db.batch()
-            val custRef = khataCollection(uid).document(account.id)
-            batch.update(
-                custRef,
-                mapOf(
-                    "currentBalance" to newBalance,
-                    "totalCreditGiven" to newTotalCredit,
-                    "lastActivityAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val live = state.khataAccounts.firstOrNull { it.id == account.id } ?: account
+                val now = nowTs()
+                val newBalance = roundMoney(live.currentBalance + cleanAmount)
+                val newTotalCredit = roundMoney(live.totalCreditGiven + cleanAmount)
+                val nextAccounts = state.khataAccounts.map { acct ->
+                    if (acct.id == live.id) {
+                        acct.copy(
+                            currentBalance = newBalance,
+                            totalCreditGiven = newTotalCredit,
+                            lastActivityAt = now,
+                            updatedAt = now
+                        )
+                    } else acct
+                }
+                val entry = KhataEntry(
+                    id = newId(),
+                    userId = LOCAL_USER_ID,
+                    customerId = live.id,
+                    type = KhataEntryType.CREDIT.name,
+                    amount = cleanAmount,
+                    balanceAfter = newBalance,
+                    note = cleanNote.ifEmpty { "Manual store credit" },
+                    createdAt = now
                 )
-            )
-            val entryRef = khataEntriesCollection(uid, account.id).document()
-            batch.set(
-                entryRef,
-                mapOf(
-                    "userId" to uid,
-                    "customerId" to account.id,
-                    "type" to KhataEntryType.CREDIT.name,
-                    "amount" to cleanAmount,
-                    "balanceAfter" to newBalance,
-                    "billId" to "",
-                    "invoiceNumber" to "",
-                    "note" to cleanNote.ifEmpty { "Manual store credit" },
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.commit().await()
-            Result.success(newBalance)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+                val nextEntries = state.khataEntries + (live.id to ((state.khataEntries[live.id] ?: emptyList()) + entry))
+                state.copy(khataAccounts = nextAccounts, khataEntries = nextEntries) to newBalance
+            }
         }
     }
 
-    suspend fun deleteKhataAccount(userId: String, customerId: String): Result<Unit> {
-        val path = "users/$userId/khata/$customerId"
-        return try {
-            val uid = requireUserId(userId)
-            require(customerId.isNotBlank()) { "Customer ID is required." }
-            val entriesSnap = khataEntriesCollection(uid, customerId).get().await()
-            val batch = db.batch()
-            entriesSnap.documents.take(400).forEach { doc -> batch.delete(doc.reference) }
-            batch.delete(khataCollection(uid).document(customerId))
-            batch.commit().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deleteKhataAccount(userId: String, customerId: String): Result<Unit> = runSafe {
+        require(customerId.isNotBlank()) { "Customer ID is required." }
+        mutate { state ->
+            state.copy(
+                khataAccounts = state.khataAccounts.filterNot { it.id == customerId },
+                khataEntries = state.khataEntries - customerId
+            ) to Unit
         }
     }
 
@@ -1387,64 +1186,34 @@ class LedgerRepository(
             partialPaidNow = amountPaidNow
         )
 
-        val path = "users/$userId/purchases"
-        return try {
-            val uid = requireUserId(userId)
-            val batch = db.batch()
-            val purchaseRef = purchasesCollection(uid).document()
-            batch.set(
-                purchaseRef,
-                mapOf(
-                    "userId" to uid,
-                    "supplierName" to cleanSupplier,
-                    "supplierPhone" to cleanPhone,
-                    "invoiceNumber" to cleanInvoice,
-                    "paymentStatus" to totals.paymentStatus.name,
-                    "items" to normalizedItems.map { it.toMap() },
-                    "subtotal" to totals.subtotal,
-                    "taxPercent" to totals.taxPercent,
-                    "taxAmount" to totals.taxAmount,
-                    "total" to totals.total,
-                    "amountPaid" to totals.amountPaid,
-                    "balanceDue" to totals.balanceDue,
-                    "notes" to cleanNotes,
-                    "paymentMode" to paymentMode.name,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val purchase = Purchase(
+                    id = newId(),
+                    userId = LOCAL_USER_ID,
+                    supplierName = cleanSupplier,
+                    supplierPhone = cleanPhone,
+                    invoiceNumber = cleanInvoice,
+                    paymentStatus = totals.paymentStatus.name,
+                    items = normalizedItems,
+                    subtotal = totals.subtotal,
+                    taxPercent = totals.taxPercent,
+                    taxAmount = totals.taxAmount,
+                    total = totals.total,
+                    amountPaid = totals.amountPaid,
+                    balanceDue = totals.balanceDue,
+                    notes = cleanNotes,
+                    paymentMode = paymentMode.name,
+                    createdAt = now,
+                    updatedAt = now
                 )
-            )
-
-            // Atomically add stock and update unit cost price for linked inventory items
-            val inventoryById = inventorySnapshot.associateBy { it.id }
-            val qtyAddedByItem = mutableMapOf<String, Long>()
-            val latestCostByItem = mutableMapOf<String, Double>()
-            normalizedItems.forEach { line ->
-                if (line.itemId.isNotBlank() && inventoryById.containsKey(line.itemId)) {
-                    qtyAddedByItem[line.itemId] = (qtyAddedByItem[line.itemId] ?: 0L) + line.quantity
-                    latestCostByItem[line.itemId] = line.unitCost
-                }
+                val nextInventory = applyPurchaseRestock(state.inventory, normalizedItems, now).first
+                state.copy(
+                    purchases = state.purchases + purchase,
+                    inventory = nextInventory
+                ) to Unit
             }
-            qtyAddedByItem.forEach { (itemId, addedQty) ->
-                val existing = inventoryById[itemId] ?: return@forEach
-                val nextQty = (existing.quantity + addedQty).coerceAtMost(10_000_000L)
-                val nextCost = roundMoney(latestCostByItem[itemId] ?: existing.costPrice)
-                batch.update(
-                    inventoryCollection(uid).document(itemId),
-                    mapOf(
-                        "quantity" to nextQty,
-                        "costPrice" to nextCost,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-            }
-
-            batch.commit().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
         }
     }
 
@@ -1458,36 +1227,30 @@ class LedgerRepository(
         if (cleanPayment <= 0.0) {
             return Result.failure(IllegalArgumentException("Enter a payment amount greater than zero."))
         }
-        if (cleanPayment > purchase.balanceDue + 0.01) {
-            return Result.failure(IllegalArgumentException("Payment cannot exceed the remaining balance due."))
-        }
-
-        val path = "users/$userId/purchases/${purchase.id}"
-        return try {
-            val uid = requireUserId(userId)
+        return runSafe {
             require(purchase.id.isNotBlank()) { "Purchase ID is required." }
-            val nextPaid = roundMoney((purchase.amountPaid + cleanPayment).coerceAtMost(purchase.total))
-            val nextDue = roundMoney(max(0.0, purchase.total - nextPaid))
-            val nextStatus = if (nextDue <= 0.005) {
-                PurchasePaymentStatus.PAID
-            } else {
-                PurchasePaymentStatus.PARTIAL
+            mutate { state ->
+                val live = state.purchases.firstOrNull { it.id == purchase.id } ?: purchase
+                require(cleanPayment <= live.balanceDue + 0.01) {
+                    "Payment cannot exceed the remaining balance due."
+                }
+                val now = nowTs()
+                val nextPaid = roundMoney((live.amountPaid + cleanPayment).coerceAtMost(live.total))
+                val nextDue = roundMoney(max(0.0, live.total - nextPaid))
+                val nextStatus = if (nextDue <= 0.005) PurchasePaymentStatus.PAID else PurchasePaymentStatus.PARTIAL
+                val nextPurchases = state.purchases.map { p ->
+                    if (p.id == live.id) {
+                        p.copy(
+                            amountPaid = nextPaid,
+                            balanceDue = nextDue,
+                            paymentStatus = nextStatus.name,
+                            paymentMode = paymentMode.name,
+                            updatedAt = now
+                        )
+                    } else p
+                }
+                state.copy(purchases = nextPurchases) to nextStatus
             }
-            purchasesCollection(uid).document(purchase.id).update(
-                mapOf(
-                    "amountPaid" to nextPaid,
-                    "balanceDue" to nextDue,
-                    "paymentStatus" to nextStatus.name,
-                    "paymentMode" to paymentMode.name,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(nextStatus)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
         }
     }
 
@@ -1500,37 +1263,23 @@ class LedgerRepository(
         if (cleanNotes.length > 300) {
             return Result.failure(IllegalArgumentException("Notes must be 300 characters or fewer."))
         }
-        val path = "users/$userId/purchases/$purchaseId"
-        return try {
-            val uid = requireUserId(userId)
+        return runSafe {
             require(purchaseId.isNotBlank()) { "Purchase ID is required." }
-            purchasesCollection(uid).document(purchaseId).update(
-                mapOf(
-                    "notes" to cleanNotes,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+            mutate { state ->
+                val now = nowTs()
+                state.copy(
+                    purchases = state.purchases.map { p ->
+                        if (p.id == purchaseId) p.copy(notes = cleanNotes, updatedAt = now) else p
+                    }
+                ) to Unit
+            }
         }
     }
 
-    suspend fun deletePurchase(userId: String, purchaseId: String): Result<Unit> {
-        val path = "users/$userId/purchases/$purchaseId"
-        return try {
-            val uid = requireUserId(userId)
-            require(purchaseId.isNotBlank()) { "Purchase ID is required." }
-            purchasesCollection(uid).document(purchaseId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deletePurchase(userId: String, purchaseId: String): Result<Unit> = runSafe {
+        require(purchaseId.isNotBlank()) { "Purchase ID is required." }
+        mutate { state ->
+            state.copy(purchases = state.purchases.filterNot { it.id == purchaseId }) to Unit
         }
     }
 
@@ -1590,58 +1339,41 @@ class LedgerRepository(
                 unitCost = roundMoney(it.unitCost)
             )
         }
-        val totals = computePurchaseReturnTotals(
-            items = normalizedItems,
-            taxPercent = taxPercent
-        )
+        val totals = computePurchaseReturnTotals(items = normalizedItems, taxPercent = taxPercent)
 
-        val path = "users/$userId/purchaseReturns"
-        return try {
-            val uid = requireUserId(userId)
-            val batch = db.batch()
-            val returnRef = purchaseReturnsCollection(uid).document()
-            batch.set(
-                returnRef,
-                mapOf(
-                    "userId" to uid,
-                    "returnNumber" to cleanReturnNo,
-                    "linkedPurchaseId" to cleanLinkedId,
-                    "linkedInvoiceNumber" to cleanLinkedInv,
-                    "supplierName" to cleanSupplier,
-                    "supplierPhone" to cleanPhone,
-                    "reason" to reason.name,
-                    "settlementStatus" to settlementStatus.name,
-                    "items" to normalizedItems.map { it.toMap() },
-                    "subtotal" to totals.subtotal,
-                    "taxPercent" to totals.taxPercent,
-                    "taxAmount" to totals.taxAmount,
-                    "total" to totals.total,
-                    "notes" to cleanNotes,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val purchaseReturn = PurchaseReturn(
+                    id = newId(),
+                    userId = LOCAL_USER_ID,
+                    returnNumber = cleanReturnNo,
+                    linkedPurchaseId = cleanLinkedId,
+                    linkedInvoiceNumber = cleanLinkedInv,
+                    supplierName = cleanSupplier,
+                    supplierPhone = cleanPhone,
+                    reason = reason.name,
+                    settlementStatus = settlementStatus.name,
+                    items = normalizedItems,
+                    subtotal = totals.subtotal,
+                    taxPercent = totals.taxPercent,
+                    taxAmount = totals.taxAmount,
+                    total = totals.total,
+                    notes = cleanNotes,
+                    createdAt = now,
+                    updatedAt = now
                 )
-            )
-
-            // Atomically deduct returned stock from linked inventory items (costPrice preserved)
-            val inventoryById = inventorySnapshot.associateBy { it.id }
-            val deductions = computeStockDeductions(normalizedItems, inventoryById)
-            deductions.forEach { (itemId, nextQty) ->
-                batch.update(
-                    inventoryCollection(uid).document(itemId),
-                    mapOf(
-                        "quantity" to nextQty,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
+                val inventoryById = state.inventory.associateBy { it.id }
+                val deductions = computeStockDeductions(normalizedItems, inventoryById)
+                val nextInventory = state.inventory.map { item ->
+                    val nextQty = deductions[item.id]
+                    if (nextQty != null) item.copy(quantity = nextQty, updatedAt = now) else item
+                }
+                state.copy(
+                    purchaseReturns = state.purchaseReturns + purchaseReturn,
+                    inventory = nextInventory
+                ) to deductions.size
             }
-
-            batch.commit().await()
-            Result.success(deductions.size)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
         }
     }
 
@@ -1650,25 +1382,21 @@ class LedgerRepository(
         returnId: String,
         newStatus: ReturnSettlementStatus,
         paymentMode: PaymentMode? = null
-    ): Result<Unit> {
-        val path = "users/$userId/purchaseReturns/$returnId"
-        return try {
-            val uid = requireUserId(userId)
-            require(returnId.isNotBlank()) { "Return ID is required." }
-            val updates = mutableMapOf<String, Any>(
-                "settlementStatus" to newStatus.name,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (paymentMode != null) {
-                updates["paymentMode"] = paymentMode.name
-            }
-            purchaseReturnsCollection(uid).document(returnId).update(updates).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+    ): Result<Unit> = runSafe {
+        require(returnId.isNotBlank()) { "Return ID is required." }
+        mutate { state ->
+            val now = nowTs()
+            state.copy(
+                purchaseReturns = state.purchaseReturns.map { ret ->
+                    if (ret.id == returnId) {
+                        ret.copy(
+                            settlementStatus = newStatus.name,
+                            paymentMode = paymentMode?.name ?: ret.paymentMode,
+                            updatedAt = now
+                        )
+                    } else ret
+                }
+            ) to Unit
         }
     }
 
@@ -1681,53 +1409,27 @@ class LedgerRepository(
         if (cleanNotes.length > 300) {
             return Result.failure(IllegalArgumentException("Notes must be 300 characters or fewer."))
         }
-        val path = "users/$userId/purchaseReturns/$returnId"
-        return try {
-            val uid = requireUserId(userId)
+        return runSafe {
             require(returnId.isNotBlank()) { "Return ID is required." }
-            purchaseReturnsCollection(uid).document(returnId).update(
-                mapOf(
-                    "notes" to cleanNotes,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+            mutate { state ->
+                val now = nowTs()
+                state.copy(
+                    purchaseReturns = state.purchaseReturns.map { ret ->
+                        if (ret.id == returnId) ret.copy(notes = cleanNotes, updatedAt = now) else ret
+                    }
+                ) to Unit
+            }
         }
     }
 
-    suspend fun deletePurchaseReturn(userId: String, returnId: String): Result<Unit> {
-        val path = "users/$userId/purchaseReturns/$returnId"
-        return try {
-            val uid = requireUserId(userId)
-            require(returnId.isNotBlank()) { "Return ID is required." }
-            purchaseReturnsCollection(uid).document(returnId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deletePurchaseReturn(userId: String, returnId: String): Result<Unit> = runSafe {
+        require(returnId.isNotBlank()) { "Return ID is required." }
+        mutate { state ->
+            state.copy(purchaseReturns = state.purchaseReturns.filterNot { it.id == returnId }) to Unit
         }
     }
 
-    fun observeVoiceShortcuts(userId: String): Flow<List<VoiceShortcut>> =
-        voiceShortcutsCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    VoiceShortcut::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedBy { it.label.lowercase() }
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/voiceShortcuts", userId)
-                throw error
-            }
+    // ---- Voice Shortcut Operations ----
 
     suspend fun saveVoiceShortcut(
         userId: String,
@@ -1751,56 +1453,42 @@ class LedgerRepository(
         }
 
         val isUpdate = !existingId.isNullOrBlank()
-        val path = if (isUpdate) "users/$userId/voiceShortcuts/$existingId" else "users/$userId/voiceShortcuts"
-        val op = if (isUpdate) OperationType.UPDATE else OperationType.CREATE
-
-        return try {
-            val uid = requireUserId(userId)
-            val col = voiceShortcutsCollection(uid)
-            if (isUpdate) {
-                col.document(existingId).update(
-                    mapOf(
-                        "label" to cleanLabel,
-                        "promptText" to cleanPrompt,
-                        "defaultStatus" to defaultStatus.name,
-                        "languageTag" to cleanLang,
-                        "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val nextShortcuts = if (isUpdate) {
+                    state.voiceShortcuts.map { sc ->
+                        if (sc.id == existingId) {
+                            sc.copy(
+                                label = cleanLabel,
+                                promptText = cleanPrompt,
+                                defaultStatus = defaultStatus.name,
+                                languageTag = cleanLang,
+                                updatedAt = now
+                            )
+                        } else sc
+                    }
+                } else {
+                    state.voiceShortcuts + VoiceShortcut(
+                        id = newId(),
+                        userId = LOCAL_USER_ID,
+                        label = cleanLabel,
+                        promptText = cleanPrompt,
+                        defaultStatus = defaultStatus.name,
+                        languageTag = cleanLang,
+                        createdAt = now,
+                        updatedAt = now
                     )
-                ).await()
-            } else {
-                col.document().set(
-                    mapOf(
-                        "userId" to uid,
-                        "label" to cleanLabel,
-                        "promptText" to cleanPrompt,
-                        "defaultStatus" to defaultStatus.name,
-                        "languageTag" to cleanLang,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                }
+                state.copy(voiceShortcuts = nextShortcuts) to Unit
             }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, op, path)
-            Result.failure(e)
         }
     }
 
-    suspend fun deleteVoiceShortcut(userId: String, shortcutId: String): Result<Unit> {
-        val path = "users/$userId/voiceShortcuts/$shortcutId"
-        return try {
-            val uid = requireUserId(userId)
-            require(shortcutId.isNotBlank()) { "Shortcut ID is required." }
-            voiceShortcutsCollection(uid).document(shortcutId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deleteVoiceShortcut(userId: String, shortcutId: String): Result<Unit> = runSafe {
+        require(shortcutId.isNotBlank()) { "Shortcut ID is required." }
+        mutate { state ->
+            state.copy(voiceShortcuts = state.voiceShortcuts.filterNot { it.id == shortcutId }) to Unit
         }
     }
 
@@ -1813,68 +1501,55 @@ class LedgerRepository(
         if (drafts.isEmpty()) {
             return Result.failure(IllegalArgumentException("Select at least one supplier order to create."))
         }
-        val path = "users/$userId/purchaseOrders"
-        return try {
-            val uid = requireUserId(userId)
-            val batch = db.batch()
-            drafts.forEach { draft ->
-                val cleanSupplier = draft.supplierName.trim()
-                val cleanPhone = draft.supplierPhone.trim()
-                val cleanPoNo = draft.poNumber.trim()
-                val cleanNotes = draft.notes.trim()
-                require(cleanSupplier.isNotEmpty() && cleanSupplier.length <= 100) {
-                    "Supplier name must be 1–100 characters."
-                }
-                require(cleanPhone.length <= 30) { "Phone must be 30 characters or fewer." }
-                require(cleanPoNo.length <= 40) { "PO number must be 40 characters or fewer." }
-                require(cleanNotes.length <= 300) { "Notes must be 300 characters or fewer." }
-                require(draft.items.isNotEmpty() && draft.items.size <= 50) {
-                    "Each PO must have 1–50 line items."
-                }
-                require(draft.items.all { it.quantity > 0L && it.unitCost >= 0.0 && it.name.trim().isNotEmpty() }) {
-                    "Every item needs a name, quantity above 0, and non-negative cost."
-                }
-
-                val normalizedItems = draft.items.map { line ->
-                    PurchaseLineItem(
-                        itemId = line.itemId,
-                        name = line.name.trim().take(120),
-                        quantity = line.quantity,
-                        unitCost = roundMoney(line.unitCost)
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                val created = drafts.map { draft ->
+                    val cleanSupplier = draft.supplierName.trim()
+                    val cleanPhone = draft.supplierPhone.trim()
+                    val cleanPoNo = draft.poNumber.trim()
+                    val cleanNotes = draft.notes.trim()
+                    require(cleanSupplier.isNotEmpty() && cleanSupplier.length <= 100) {
+                        "Supplier name must be 1–100 characters."
+                    }
+                    require(cleanPhone.length <= 30) { "Phone must be 30 characters or fewer." }
+                    require(cleanPoNo.length <= 40) { "PO number must be 40 characters or fewer." }
+                    require(cleanNotes.length <= 300) { "Notes must be 300 characters or fewer." }
+                    require(draft.items.isNotEmpty() && draft.items.size <= 50) {
+                        "Each PO must have 1–50 line items."
+                    }
+                    require(draft.items.all { it.quantity > 0L && it.unitCost >= 0.0 && it.name.trim().isNotEmpty() }) {
+                        "Every item needs a name, quantity above 0, and non-negative cost."
+                    }
+                    val normalizedItems = draft.items.map { line ->
+                        PurchaseLineItem(
+                            itemId = line.itemId,
+                            name = line.name.trim().take(120),
+                            quantity = line.quantity,
+                            unitCost = roundMoney(line.unitCost)
+                        )
+                    }
+                    val totals = computePurchaseReturnTotals(items = normalizedItems, taxPercent = draft.taxPercent)
+                    PurchaseOrder(
+                        id = newId(),
+                        userId = LOCAL_USER_ID,
+                        poNumber = cleanPoNo,
+                        supplierName = cleanSupplier,
+                        supplierPhone = cleanPhone,
+                        status = PurchaseOrderStatus.DRAFT.name,
+                        items = normalizedItems,
+                        subtotal = totals.subtotal,
+                        taxPercent = totals.taxPercent,
+                        taxAmount = totals.taxAmount,
+                        total = totals.total,
+                        linkedPurchaseId = "",
+                        notes = cleanNotes,
+                        createdAt = now,
+                        updatedAt = now
                     )
                 }
-                val totals = computePurchaseReturnTotals(
-                    items = normalizedItems,
-                    taxPercent = draft.taxPercent
-                )
-                val ref = purchaseOrdersCollection(uid).document()
-                batch.set(
-                    ref,
-                    mapOf(
-                        "userId" to uid,
-                        "poNumber" to cleanPoNo,
-                        "supplierName" to cleanSupplier,
-                        "supplierPhone" to cleanPhone,
-                        "status" to PurchaseOrderStatus.DRAFT.name,
-                        "items" to normalizedItems.map { it.toMap() },
-                        "subtotal" to totals.subtotal,
-                        "taxPercent" to totals.taxPercent,
-                        "taxAmount" to totals.taxAmount,
-                        "total" to totals.total,
-                        "linkedPurchaseId" to "",
-                        "notes" to cleanNotes,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
+                state.copy(purchaseOrders = state.purchaseOrders + created) to created.size
             }
-            batch.commit().await()
-            Result.success(drafts.size)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
         }
     }
 
@@ -1882,23 +1557,15 @@ class LedgerRepository(
         userId: String,
         orderId: String,
         newStatus: PurchaseOrderStatus
-    ): Result<Unit> {
-        val path = "users/$userId/purchaseOrders/$orderId"
-        return try {
-            val uid = requireUserId(userId)
-            require(orderId.isNotBlank()) { "Order ID is required." }
-            purchaseOrdersCollection(uid).document(orderId).update(
-                mapOf(
-                    "status" to newStatus.name,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+    ): Result<Unit> = runSafe {
+        require(orderId.isNotBlank()) { "Order ID is required." }
+        mutate { state ->
+            val now = nowTs()
+            state.copy(
+                purchaseOrders = state.purchaseOrders.map { po ->
+                    if (po.id == orderId) po.copy(status = newStatus.name, updatedAt = now) else po
+                }
+            ) to Unit
         }
     }
 
@@ -1911,37 +1578,23 @@ class LedgerRepository(
         if (cleanNotes.length > 300) {
             return Result.failure(IllegalArgumentException("Notes must be 300 characters or fewer."))
         }
-        val path = "users/$userId/purchaseOrders/$orderId"
-        return try {
-            val uid = requireUserId(userId)
+        return runSafe {
             require(orderId.isNotBlank()) { "Order ID is required." }
-            purchaseOrdersCollection(uid).document(orderId).update(
-                mapOf(
-                    "notes" to cleanNotes,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+            mutate { state ->
+                val now = nowTs()
+                state.copy(
+                    purchaseOrders = state.purchaseOrders.map { po ->
+                        if (po.id == orderId) po.copy(notes = cleanNotes, updatedAt = now) else po
+                    }
+                ) to Unit
+            }
         }
     }
 
-    suspend fun deletePurchaseOrder(userId: String, orderId: String): Result<Unit> {
-        val path = "users/$userId/purchaseOrders/$orderId"
-        return try {
-            val uid = requireUserId(userId)
-            require(orderId.isNotBlank()) { "Order ID is required." }
-            purchaseOrdersCollection(uid).document(orderId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deletePurchaseOrder(userId: String, orderId: String): Result<Unit> = runSafe {
+        require(orderId.isNotBlank()) { "Order ID is required." }
+        mutate { state ->
+            state.copy(purchaseOrders = state.purchaseOrders.filterNot { it.id == orderId }) to Unit
         }
     }
 
@@ -1957,9 +1610,6 @@ class LedgerRepository(
     ): Result<Int> {
         if (order.id.isBlank()) {
             return Result.failure(IllegalArgumentException("Invalid Purchase Order."))
-        }
-        if (order.orderStatus == PurchaseOrderStatus.RECEIVED) {
-            return Result.failure(IllegalArgumentException("This Purchase Order has already been received."))
         }
         val cleanInvoice = invoiceNumber.trim()
         val cleanNotes = notes.trim()
@@ -1988,126 +1638,66 @@ class LedgerRepository(
             partialPaidNow = amountPaidNow
         )
 
-        val path = "users/$userId/purchaseOrders/${order.id}"
-        return try {
-            val uid = requireUserId(userId)
-            val batch = db.batch()
-            val purchaseRef = purchasesCollection(uid).document()
-            batch.set(
-                purchaseRef,
-                mapOf(
-                    "userId" to uid,
-                    "supplierName" to order.supplierName.trim().take(100),
-                    "supplierPhone" to order.supplierPhone.trim().take(30),
-                    "invoiceNumber" to cleanInvoice,
-                    "paymentStatus" to totals.paymentStatus.name,
-                    "items" to normalizedItems.map { it.toMap() },
-                    "subtotal" to totals.subtotal,
-                    "taxPercent" to totals.taxPercent,
-                    "taxAmount" to totals.taxAmount,
-                    "total" to totals.total,
-                    "amountPaid" to totals.amountPaid,
-                    "balanceDue" to totals.balanceDue,
-                    "notes" to cleanNotes,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-
-            // Atomically increment inventory stock and refresh cost prices
-            val inventoryById = inventorySnapshot.associateBy { it.id }
-            val qtyAddedByItem = mutableMapOf<String, Long>()
-            val latestCostByItem = mutableMapOf<String, Double>()
-            normalizedItems.forEach { line ->
-                if (line.itemId.isNotBlank() && inventoryById.containsKey(line.itemId)) {
-                    qtyAddedByItem[line.itemId] = (qtyAddedByItem[line.itemId] ?: 0L) + line.quantity
-                    latestCostByItem[line.itemId] = line.unitCost
+        return runSafe {
+            mutate { state ->
+                val liveOrder = state.purchaseOrders.firstOrNull { it.id == order.id } ?: order
+                require(liveOrder.orderStatus != PurchaseOrderStatus.RECEIVED) {
+                    "This Purchase Order has already been received."
                 }
-            }
-            qtyAddedByItem.forEach { (itemId, addedQty) ->
-                val existing = inventoryById[itemId] ?: return@forEach
-                val nextQty = (existing.quantity + addedQty).coerceAtMost(10_000_000L)
-                val nextCost = roundMoney(latestCostByItem[itemId] ?: existing.costPrice)
-                batch.update(
-                    inventoryCollection(uid).document(itemId),
-                    mapOf(
-                        "quantity" to nextQty,
-                        "costPrice" to nextCost,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
+                val now = nowTs()
+                val purchaseId = newId()
+                val purchase = Purchase(
+                    id = purchaseId,
+                    userId = LOCAL_USER_ID,
+                    supplierName = liveOrder.supplierName.trim().take(100),
+                    supplierPhone = liveOrder.supplierPhone.trim().take(30),
+                    invoiceNumber = cleanInvoice,
+                    paymentStatus = totals.paymentStatus.name,
+                    items = normalizedItems,
+                    subtotal = totals.subtotal,
+                    taxPercent = totals.taxPercent,
+                    taxAmount = totals.taxAmount,
+                    total = totals.total,
+                    amountPaid = totals.amountPaid,
+                    balanceDue = totals.balanceDue,
+                    notes = cleanNotes,
+                    createdAt = now,
+                    updatedAt = now
                 )
+                val (nextInventory, touchedCount) = applyPurchaseRestock(state.inventory, normalizedItems, now)
+                val nextOrders = state.purchaseOrders.map { po ->
+                    if (po.id == liveOrder.id) {
+                        po.copy(
+                            status = PurchaseOrderStatus.RECEIVED.name,
+                            linkedPurchaseId = purchaseId,
+                            notes = cleanNotes.ifBlank { po.notes }.take(300),
+                            updatedAt = now
+                        )
+                    } else po
+                }
+                state.copy(
+                    purchases = state.purchases + purchase,
+                    inventory = nextInventory,
+                    purchaseOrders = nextOrders
+                ) to touchedCount
             }
-
-            // Transition PO to terminal RECEIVED status linked to the new Purchase bill
-            batch.update(
-                purchaseOrdersCollection(uid).document(order.id),
-                mapOf(
-                    "status" to PurchaseOrderStatus.RECEIVED.name,
-                    "linkedPurchaseId" to purchaseRef.id,
-                    "notes" to cleanNotes.ifBlank { order.notes }.take(300),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-
-            batch.commit().await()
-            Result.success(qtyAddedByItem.size)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
         }
     }
 
-    // ---- Day Book / Manual Cash Entry Operations ----
+    // ---- Day Book / Cash Entry Operations ----
 
-    fun observeCashEntries(userId: String): Flow<List<CashEntry>> =
-        cashEntriesCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    CashEntry::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/cashEntries", userId)
-                throw error
-            }
-
-    /**
-     * Fetches Khata ledger entries for accounts whose lastActivityAt falls on or after [minActivityMillis].
-     * Avoids needing a Firestore collectionGroup index while still capturing every repayment on that day.
-     */
     suspend fun fetchKhataEntriesForAccounts(
         userId: String,
         accounts: List<KhataAccount>,
         minActivityMillis: Long
-    ): Result<List<KhataEntry>> {
-        val eligible = accounts.filter { acc ->
+    ): Result<List<KhataEntry>> = runSafe {
+        ensureLoaded()
+        val state = stateFlow.value
+        val eligibleIds = accounts.filter { acc ->
             acc.id.isNotBlank() &&
                 (acc.lastActivityAt?.toDate()?.time ?: Long.MAX_VALUE) >= minActivityMillis
-        }
-        if (eligible.isEmpty()) return Result.success(emptyList())
-
-        val path = "users/$userId/khata/*/entries"
-        return try {
-            val uid = requireUserId(userId)
-            val all = mutableListOf<KhataEntry>()
-            for (account in eligible) {
-                val snap = khataEntriesCollection(uid, account.id).get().await()
-                all += snap.toObjects(
-                    KhataEntry::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                )
-            }
-            Result.success(all)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.LIST, path)
-            Result.failure(e)
-        }
+        }.map { it.id }
+        eligibleIds.flatMap { id -> state.khataEntries[id] ?: emptyList() }
     }
 
     suspend fun saveCashEntry(
@@ -2138,87 +1728,54 @@ class LedgerRepository(
         }
 
         val isUpdate = !existingId.isNullOrBlank()
-        val path = if (isUpdate) "users/$userId/cashEntries/$existingId" else "users/$userId/cashEntries"
-        return try {
-            val uid = requireUserId(userId)
-            val ref = if (isUpdate) {
-                cashEntriesCollection(uid).document(existingId!!)
-            } else {
-                cashEntriesCollection(uid).document()
-            }
-            if (isUpdate) {
-                ref.update(
-                    mapOf(
-                        "direction" to direction.name,
-                        "category" to category.name,
-                        "title" to cleanTitle,
-                        "amount" to cleanAmount,
-                        "paymentMode" to paymentMode.name,
-                        "entryDateKey" to entryDateKey,
-                        "notes" to cleanNotes,
-                        "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                if (isUpdate && existingId != null) {
+                    val nextEntries = state.cashEntries.map { entry ->
+                        if (entry.id == existingId) {
+                            entry.copy(
+                                direction = direction.name,
+                                category = category.name,
+                                title = cleanTitle,
+                                amount = cleanAmount,
+                                paymentMode = paymentMode.name,
+                                entryDateKey = entryDateKey,
+                                notes = cleanNotes,
+                                updatedAt = now
+                            )
+                        } else entry
+                    }
+                    state.copy(cashEntries = nextEntries) to existingId
+                } else {
+                    val id = newId()
+                    val entry = CashEntry(
+                        id = id,
+                        userId = LOCAL_USER_ID,
+                        direction = direction.name,
+                        category = category.name,
+                        title = cleanTitle,
+                        amount = cleanAmount,
+                        paymentMode = paymentMode.name,
+                        entryDateKey = entryDateKey,
+                        notes = cleanNotes,
+                        createdAt = now,
+                        updatedAt = now
                     )
-                ).await()
-            } else {
-                ref.set(
-                    mapOf(
-                        "userId" to uid,
-                        "direction" to direction.name,
-                        "category" to category.name,
-                        "title" to cleanTitle,
-                        "amount" to cleanAmount,
-                        "paymentMode" to paymentMode.name,
-                        "entryDateKey" to entryDateKey,
-                        "notes" to cleanNotes,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                    state.copy(cashEntries = state.cashEntries + entry) to id
+                }
             }
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(
-                e,
-                if (isUpdate) OperationType.UPDATE else OperationType.CREATE,
-                path
-            )
-            Result.failure(e)
         }
     }
 
-    suspend fun deleteCashEntry(userId: String, entryId: String): Result<Unit> {
-        val path = "users/$userId/cashEntries/$entryId"
-        return try {
-            val uid = requireUserId(userId)
-            require(entryId.isNotBlank()) { "Entry ID is required." }
-            cashEntriesCollection(uid).document(entryId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deleteCashEntry(userId: String, entryId: String): Result<Unit> = runSafe {
+        require(entryId.isNotBlank()) { "Entry ID is required." }
+        mutate { state ->
+            state.copy(cashEntries = state.cashEntries.filterNot { it.id == entryId }) to Unit
         }
     }
 
-    fun observeItemDemands(userId: String): Flow<List<ItemDemandRequest>> =
-        itemDemandsCollection(userId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(
-                    ItemDemandRequest::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedWith(
-                    compareByDescending<ItemDemandRequest> { it.demandPriority == DemandPriority.HIGH }
-                        .thenByDescending { (it.updatedAt ?: it.createdAt) ?: Timestamp(0, 0) }
-                )
-            }
-            .catch { error ->
-                logStreamError(error, OperationType.LIST, "users/$userId/itemDemands", userId)
-                throw error
-            }
+    // ---- Item Demand Operations ----
 
     suspend fun saveItemDemand(
         userId: String,
@@ -2242,55 +1799,45 @@ class LedgerRepository(
             return Result.failure(IllegalArgumentException("Enter an item name between 1 and 120 characters."))
         }
         val isUpdate = !existingId.isNullOrBlank()
-        val path = if (isUpdate) "users/$userId/itemDemands/$existingId" else "users/$userId/itemDemands"
-        return try {
-            val uid = requireUserId(userId)
-            val ref = if (isUpdate) {
-                itemDemandsCollection(uid).document(existingId)
-            } else {
-                itemDemandsCollection(uid).document()
-            }
-            if (isUpdate) {
-                ref.update(
-                    mapOf(
-                        "itemId" to cleanItemId,
-                        "itemName" to cleanName,
-                        "requestedQty" to cleanQty,
-                        "customerName" to cleanCust,
-                        "customerPhone" to cleanPhone,
-                        "priority" to priority.name,
-                        "status" to status.name,
-                        "notes" to cleanNotes,
-                        "updatedAt" to FieldValue.serverTimestamp()
+        return runSafe {
+            mutate { state ->
+                val now = nowTs()
+                if (isUpdate && existingId != null) {
+                    val nextDemands = state.itemDemands.map { req ->
+                        if (req.id == existingId) {
+                            req.copy(
+                                itemId = cleanItemId,
+                                itemName = cleanName,
+                                requestedQty = cleanQty,
+                                customerName = cleanCust,
+                                customerPhone = cleanPhone,
+                                priority = priority.name,
+                                status = status.name,
+                                notes = cleanNotes,
+                                updatedAt = now
+                            )
+                        } else req
+                    }
+                    state.copy(itemDemands = nextDemands) to existingId
+                } else {
+                    val id = newId()
+                    val req = ItemDemandRequest(
+                        id = id,
+                        userId = LOCAL_USER_ID,
+                        itemId = cleanItemId,
+                        itemName = cleanName,
+                        requestedQty = cleanQty,
+                        customerName = cleanCust,
+                        customerPhone = cleanPhone,
+                        priority = priority.name,
+                        status = status.name,
+                        notes = cleanNotes,
+                        createdAt = now,
+                        updatedAt = now
                     )
-                ).await()
-            } else {
-                ref.set(
-                    mapOf(
-                        "userId" to uid,
-                        "itemId" to cleanItemId,
-                        "itemName" to cleanName,
-                        "requestedQty" to cleanQty,
-                        "customerName" to cleanCust,
-                        "customerPhone" to cleanPhone,
-                        "priority" to priority.name,
-                        "status" to status.name,
-                        "notes" to cleanNotes,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                    state.copy(itemDemands = state.itemDemands + req) to id
+                }
             }
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(
-                e,
-                if (isUpdate) OperationType.UPDATE else OperationType.CREATE,
-                path
-            )
-            Result.failure(e)
         }
     }
 
@@ -2298,42 +1845,641 @@ class LedgerRepository(
         userId: String,
         demandId: String,
         status: DemandStatus
-    ): Result<Unit> {
-        val path = "users/$userId/itemDemands/$demandId"
-        return try {
-            val uid = requireUserId(userId)
-            require(demandId.isNotBlank()) { "Demand ID is required." }
-            itemDemandsCollection(uid).document(demandId).update(
-                mapOf(
-                    "status" to status.name,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+    ): Result<Unit> = runSafe {
+        require(demandId.isNotBlank()) { "Demand ID is required." }
+        mutate { state ->
+            val now = nowTs()
+            state.copy(
+                itemDemands = state.itemDemands.map { req ->
+                    if (req.id == demandId) req.copy(status = status.name, updatedAt = now) else req
+                }
+            ) to Unit
         }
     }
 
-    suspend fun deleteItemDemand(userId: String, demandId: String): Result<Unit> {
-        val path = "users/$userId/itemDemands/$demandId"
-        return try {
-            val uid = requireUserId(userId)
-            require(demandId.isNotBlank()) { "Demand ID is required." }
-            itemDemandsCollection(uid).document(demandId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    suspend fun deleteItemDemand(userId: String, demandId: String): Result<Unit> = runSafe {
+        require(demandId.isNotBlank()) { "Demand ID is required." }
+        mutate { state ->
+            state.copy(itemDemands = state.itemDemands.filterNot { it.id == demandId }) to Unit
         }
+    }
+
+    // ---- Helpers ----
+
+    private fun applyStockDeduction(
+        inventory: List<InventoryItem>,
+        items: List<BillLineItem>,
+        now: Timestamp
+    ): List<InventoryItem> {
+        val qtySoldByItem = mutableMapOf<String, Long>()
+        val existingIds = inventory.map { it.id }.toSet()
+        items.forEach { line ->
+            if (line.itemId.isNotBlank() && line.itemId in existingIds) {
+                qtySoldByItem[line.itemId] = (qtySoldByItem[line.itemId] ?: 0L) + line.quantity
+            }
+        }
+        if (qtySoldByItem.isEmpty()) return inventory
+        return inventory.map { item ->
+            val sold = qtySoldByItem[item.id]
+            if (sold != null) item.copy(quantity = max(0L, item.quantity - sold), updatedAt = now) else item
+        }
+    }
+
+    private fun applyPurchaseRestock(
+        inventory: List<InventoryItem>,
+        items: List<PurchaseLineItem>,
+        now: Timestamp
+    ): Pair<List<InventoryItem>, Int> {
+        val existingIds = inventory.map { it.id }.toSet()
+        val qtyAddedByItem = mutableMapOf<String, Long>()
+        val latestCostByItem = mutableMapOf<String, Double>()
+        items.forEach { line ->
+            if (line.itemId.isNotBlank() && line.itemId in existingIds) {
+                qtyAddedByItem[line.itemId] = (qtyAddedByItem[line.itemId] ?: 0L) + line.quantity
+                latestCostByItem[line.itemId] = line.unitCost
+            }
+        }
+        if (qtyAddedByItem.isEmpty()) return inventory to 0
+        val updated = inventory.map { item ->
+            val added = qtyAddedByItem[item.id]
+            if (added != null) {
+                item.copy(
+                    quantity = (item.quantity + added).coerceAtMost(10_000_000L),
+                    costPrice = roundMoney(latestCostByItem[item.id] ?: item.costPrice),
+                    updatedAt = now
+                )
+            } else item
+        }
+        return updated to qtyAddedByItem.size
+    }
+
+    private suspend inline fun <T> runSafe(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Local DB operation failed", e)
+        Result.failure(e)
     }
 
     private fun roundMoney(value: Double): Double = roundMoneyAmount(value)
+
+    // ---- JSON Serialization ----
+
+    private fun Timestamp?.toMillisOrNull(): Long? = this?.toDate()?.time
+
+    private fun JSONObject.optTs(key: String): Timestamp? =
+        if (has(key) && !isNull(key)) Timestamp(Date(optLong(key, 0L))) else null
+
+    private fun JSONObject.safeDouble(key: String, default: Double = 0.0): Double {
+        val v = optDouble(key, default)
+        return if (v.isFinite()) v else default
+    }
+
+    private fun encodeState(state: LocalDatabaseState): JSONObject = JSONObject().apply {
+        put("version", 1)
+        put("settings", JSONObject().apply {
+            val s = state.settings
+            put("id", s.id)
+            put("userId", s.userId)
+            put("businessName", s.businessName)
+            put("currencySymbol", s.currencySymbol)
+            put("defaultTaxRate", s.defaultTaxRate)
+            put("invoicePrefix", s.invoicePrefix)
+            put("nextInvoiceSeq", s.nextInvoiceSeq)
+            put("upiId", s.upiId)
+            put("receiptPhone", s.receiptPhone)
+            put("receiptAddress", s.receiptAddress)
+            put("receiptGstin", s.receiptGstin)
+            put("receiptHeaderNote", s.receiptHeaderNote)
+            put("receiptFooterNote", s.receiptFooterNote)
+            s.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+            s.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+        })
+        put("inventory", JSONArray().apply {
+            state.inventory.forEach { item ->
+                put(JSONObject().apply {
+                    put("id", item.id)
+                    put("userId", item.userId)
+                    put("name", item.name)
+                    put("sku", item.sku)
+                    put("category", item.category)
+                    put("unitPrice", item.unitPrice)
+                    put("costPrice", item.costPrice)
+                    put("quantity", item.quantity)
+                    put("lowStockThreshold", item.lowStockThreshold)
+                    put("unit", item.unit)
+                    item.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    item.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+        put("bills", JSONArray().apply {
+            state.bills.forEach { b ->
+                put(JSONObject().apply {
+                    put("id", b.id)
+                    put("userId", b.userId)
+                    put("invoiceNumber", b.invoiceNumber)
+                    put("customerName", b.customerName)
+                    put("customerPhone", b.customerPhone)
+                    put("status", b.status)
+                    put("items", encodeBillItems(b.items))
+                    put("subtotal", b.subtotal)
+                    put("discountPercent", b.discountPercent)
+                    put("discountAmount", b.discountAmount)
+                    put("taxPercent", b.taxPercent)
+                    put("taxAmount", b.taxAmount)
+                    put("total", b.total)
+                    put("notes", b.notes)
+                    put("amountPaid", b.amountPaid)
+                    put("creditAmount", b.creditAmount)
+                    put("khataCustomerId", b.khataCustomerId)
+                    put("holdTag", b.holdTag)
+                    put("paymentMode", b.paymentMode)
+                    b.paidAt.toMillisOrNull()?.let { put("paidAt", it) }
+                    b.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    b.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+        put("khataAccounts", JSONArray().apply {
+            state.khataAccounts.forEach { a ->
+                put(JSONObject().apply {
+                    put("id", a.id)
+                    put("userId", a.userId)
+                    put("customerName", a.customerName)
+                    put("customerPhone", a.customerPhone)
+                    put("normalizedKey", a.normalizedKey)
+                    put("currentBalance", a.currentBalance)
+                    put("totalCreditGiven", a.totalCreditGiven)
+                    put("totalRepaid", a.totalRepaid)
+                    put("notes", a.notes)
+                    a.lastActivityAt.toMillisOrNull()?.let { put("lastActivityAt", it) }
+                    a.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    a.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+        put("khataEntries", JSONObject().apply {
+            state.khataEntries.forEach { (custId, list) ->
+                put(custId, JSONArray().apply {
+                    list.forEach { e ->
+                        put(JSONObject().apply {
+                            put("id", e.id)
+                            put("userId", e.userId)
+                            put("customerId", e.customerId)
+                            put("type", e.type)
+                            put("amount", e.amount)
+                            put("balanceAfter", e.balanceAfter)
+                            put("billId", e.billId)
+                            put("invoiceNumber", e.invoiceNumber)
+                            put("note", e.note)
+                            put("paymentMode", e.paymentMode)
+                            e.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                        })
+                    }
+                })
+            }
+        })
+        put("purchases", JSONArray().apply {
+            state.purchases.forEach { p ->
+                put(JSONObject().apply {
+                    put("id", p.id)
+                    put("userId", p.userId)
+                    put("supplierName", p.supplierName)
+                    put("supplierPhone", p.supplierPhone)
+                    put("invoiceNumber", p.invoiceNumber)
+                    put("paymentStatus", p.paymentStatus)
+                    put("items", encodePurchaseItems(p.items))
+                    put("subtotal", p.subtotal)
+                    put("taxPercent", p.taxPercent)
+                    put("taxAmount", p.taxAmount)
+                    put("total", p.total)
+                    put("amountPaid", p.amountPaid)
+                    put("balanceDue", p.balanceDue)
+                    put("notes", p.notes)
+                    put("paymentMode", p.paymentMode)
+                    p.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    p.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+        put("purchaseReturns", JSONArray().apply {
+            state.purchaseReturns.forEach { r ->
+                put(JSONObject().apply {
+                    put("id", r.id)
+                    put("userId", r.userId)
+                    put("returnNumber", r.returnNumber)
+                    put("linkedPurchaseId", r.linkedPurchaseId)
+                    put("linkedInvoiceNumber", r.linkedInvoiceNumber)
+                    put("supplierName", r.supplierName)
+                    put("supplierPhone", r.supplierPhone)
+                    put("reason", r.reason)
+                    put("settlementStatus", r.settlementStatus)
+                    put("items", encodePurchaseItems(r.items))
+                    put("subtotal", r.subtotal)
+                    put("taxPercent", r.taxPercent)
+                    put("taxAmount", r.taxAmount)
+                    put("total", r.total)
+                    put("notes", r.notes)
+                    put("paymentMode", r.paymentMode)
+                    r.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    r.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+        put("voiceShortcuts", JSONArray().apply {
+            state.voiceShortcuts.forEach { sc ->
+                put(JSONObject().apply {
+                    put("id", sc.id)
+                    put("userId", sc.userId)
+                    put("label", sc.label)
+                    put("promptText", sc.promptText)
+                    put("defaultStatus", sc.defaultStatus)
+                    put("languageTag", sc.languageTag)
+                    sc.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    sc.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+        put("purchaseOrders", JSONArray().apply {
+            state.purchaseOrders.forEach { po ->
+                put(JSONObject().apply {
+                    put("id", po.id)
+                    put("userId", po.userId)
+                    put("poNumber", po.poNumber)
+                    put("supplierName", po.supplierName)
+                    put("supplierPhone", po.supplierPhone)
+                    put("status", po.status)
+                    put("items", encodePurchaseItems(po.items))
+                    put("subtotal", po.subtotal)
+                    put("taxPercent", po.taxPercent)
+                    put("taxAmount", po.taxAmount)
+                    put("total", po.total)
+                    put("linkedPurchaseId", po.linkedPurchaseId)
+                    put("notes", po.notes)
+                    po.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    po.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+        put("cashEntries", JSONArray().apply {
+            state.cashEntries.forEach { c ->
+                put(JSONObject().apply {
+                    put("id", c.id)
+                    put("userId", c.userId)
+                    put("direction", c.direction)
+                    put("category", c.category)
+                    put("title", c.title)
+                    put("amount", c.amount)
+                    put("paymentMode", c.paymentMode)
+                    put("entryDateKey", c.entryDateKey)
+                    put("notes", c.notes)
+                    c.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    c.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+        put("itemDemands", JSONArray().apply {
+            state.itemDemands.forEach { d ->
+                put(JSONObject().apply {
+                    put("id", d.id)
+                    put("userId", d.userId)
+                    put("itemId", d.itemId)
+                    put("itemName", d.itemName)
+                    put("requestedQty", d.requestedQty)
+                    put("customerName", d.customerName)
+                    put("customerPhone", d.customerPhone)
+                    put("priority", d.priority)
+                    put("status", d.status)
+                    put("notes", d.notes)
+                    d.createdAt.toMillisOrNull()?.let { put("createdAt", it) }
+                    d.updatedAt.toMillisOrNull()?.let { put("updatedAt", it) }
+                })
+            }
+        })
+    }
+
+    private fun encodeBillItems(items: List<BillLineItem>): JSONArray = JSONArray().apply {
+        items.forEach { line ->
+            put(JSONObject().apply {
+                put("itemId", line.itemId)
+                put("name", line.name)
+                put("quantity", line.quantity)
+                put("unitPrice", line.unitPrice)
+            })
+        }
+    }
+
+    private fun encodePurchaseItems(items: List<PurchaseLineItem>): JSONArray = JSONArray().apply {
+        items.forEach { line ->
+            put(JSONObject().apply {
+                put("itemId", line.itemId)
+                put("name", line.name)
+                put("quantity", line.quantity)
+                put("unitCost", line.unitCost)
+            })
+        }
+    }
+
+    private fun decodeBillItems(arr: JSONArray?): List<BillLineItem> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            BillLineItem(
+                itemId = o.optString("itemId"),
+                name = o.optString("name"),
+                quantity = o.optLong("quantity", 1L),
+                unitPrice = o.safeDouble("unitPrice")
+            )
+        }
+    }
+
+    private fun decodePurchaseItems(arr: JSONArray?): List<PurchaseLineItem> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            PurchaseLineItem(
+                itemId = o.optString("itemId"),
+                name = o.optString("name"),
+                quantity = o.optLong("quantity", 1L),
+                unitCost = o.safeDouble("unitCost")
+            )
+        }
+    }
+
+    private fun decodeState(root: JSONObject): LocalDatabaseState {
+        val settingsObj = root.optJSONObject("settings")
+        val settings = if (settingsObj != null) {
+            BusinessSettings(
+                id = settingsObj.optString("id"),
+                userId = settingsObj.optString("userId", LOCAL_USER_ID),
+                businessName = settingsObj.optString("businessName", "My Store"),
+                currencySymbol = settingsObj.optString("currencySymbol", "$"),
+                defaultTaxRate = settingsObj.safeDouble("defaultTaxRate", 8.0),
+                invoicePrefix = settingsObj.optString("invoicePrefix", "INV"),
+                nextInvoiceSeq = settingsObj.optLong("nextInvoiceSeq", 1001L),
+                upiId = settingsObj.optString("upiId"),
+                receiptPhone = settingsObj.optString("receiptPhone"),
+                receiptAddress = settingsObj.optString("receiptAddress"),
+                receiptGstin = settingsObj.optString("receiptGstin"),
+                receiptHeaderNote = settingsObj.optString("receiptHeaderNote"),
+                receiptFooterNote = settingsObj.optString("receiptFooterNote"),
+                createdAt = settingsObj.optTs("createdAt"),
+                updatedAt = settingsObj.optTs("updatedAt")
+            )
+        } else {
+            BusinessSettings(userId = LOCAL_USER_ID)
+        }
+
+        val inventoryArr = root.optJSONArray("inventory")
+        val inventory = if (inventoryArr != null) {
+            (0 until inventoryArr.length()).mapNotNull { i ->
+                val o = inventoryArr.optJSONObject(i) ?: return@mapNotNull null
+                InventoryItem(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    name = o.optString("name"),
+                    sku = o.optString("sku"),
+                    category = o.optString("category", "General"),
+                    unitPrice = o.safeDouble("unitPrice"),
+                    costPrice = o.safeDouble("costPrice"),
+                    quantity = o.optLong("quantity", 0L),
+                    lowStockThreshold = o.optLong("lowStockThreshold", 5L),
+                    unit = o.optString("unit", "pcs"),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        val billsArr = root.optJSONArray("bills")
+        val bills = if (billsArr != null) {
+            (0 until billsArr.length()).mapNotNull { i ->
+                val o = billsArr.optJSONObject(i) ?: return@mapNotNull null
+                Bill(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    invoiceNumber = o.optString("invoiceNumber"),
+                    customerName = o.optString("customerName"),
+                    customerPhone = o.optString("customerPhone"),
+                    status = o.optString("status", BillStatus.PENDING.name),
+                    items = decodeBillItems(o.optJSONArray("items")),
+                    subtotal = o.safeDouble("subtotal"),
+                    discountPercent = o.safeDouble("discountPercent"),
+                    discountAmount = o.safeDouble("discountAmount"),
+                    taxPercent = o.safeDouble("taxPercent"),
+                    taxAmount = o.safeDouble("taxAmount"),
+                    total = o.safeDouble("total"),
+                    notes = o.optString("notes"),
+                    amountPaid = o.safeDouble("amountPaid"),
+                    creditAmount = o.safeDouble("creditAmount"),
+                    khataCustomerId = o.optString("khataCustomerId"),
+                    holdTag = o.optString("holdTag"),
+                    paymentMode = o.optString("paymentMode", PaymentMode.CASH.name),
+                    paidAt = o.optTs("paidAt"),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        val khataArr = root.optJSONArray("khataAccounts")
+        val khataAccounts = if (khataArr != null) {
+            (0 until khataArr.length()).mapNotNull { i ->
+                val o = khataArr.optJSONObject(i) ?: return@mapNotNull null
+                KhataAccount(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    customerName = o.optString("customerName"),
+                    customerPhone = o.optString("customerPhone"),
+                    normalizedKey = o.optString("normalizedKey"),
+                    currentBalance = o.safeDouble("currentBalance"),
+                    totalCreditGiven = o.safeDouble("totalCreditGiven"),
+                    totalRepaid = o.safeDouble("totalRepaid"),
+                    notes = o.optString("notes"),
+                    lastActivityAt = o.optTs("lastActivityAt"),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        val khataEntriesObj = root.optJSONObject("khataEntries")
+        val khataEntries = mutableMapOf<String, List<KhataEntry>>()
+        if (khataEntriesObj != null) {
+            val keys = khataEntriesObj.keys()
+            while (keys.hasNext()) {
+                val custId = keys.next()
+                val arr = khataEntriesObj.optJSONArray(custId) ?: continue
+                khataEntries[custId] = (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    KhataEntry(
+                        id = o.optString("id"),
+                        userId = o.optString("userId", LOCAL_USER_ID),
+                        customerId = o.optString("customerId", custId),
+                        type = o.optString("type", KhataEntryType.CREDIT.name),
+                        amount = o.safeDouble("amount"),
+                        balanceAfter = o.safeDouble("balanceAfter"),
+                        billId = o.optString("billId"),
+                        invoiceNumber = o.optString("invoiceNumber"),
+                        note = o.optString("note"),
+                        paymentMode = o.optString("paymentMode", PaymentMode.CASH.name),
+                        createdAt = o.optTs("createdAt")
+                    )
+                }
+            }
+        }
+
+        val purchasesArr = root.optJSONArray("purchases")
+        val purchases = if (purchasesArr != null) {
+            (0 until purchasesArr.length()).mapNotNull { i ->
+                val o = purchasesArr.optJSONObject(i) ?: return@mapNotNull null
+                Purchase(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    supplierName = o.optString("supplierName"),
+                    supplierPhone = o.optString("supplierPhone"),
+                    invoiceNumber = o.optString("invoiceNumber"),
+                    paymentStatus = o.optString("paymentStatus", PurchasePaymentStatus.UNPAID.name),
+                    items = decodePurchaseItems(o.optJSONArray("items")),
+                    subtotal = o.safeDouble("subtotal"),
+                    taxPercent = o.safeDouble("taxPercent"),
+                    taxAmount = o.safeDouble("taxAmount"),
+                    total = o.safeDouble("total"),
+                    amountPaid = o.safeDouble("amountPaid"),
+                    balanceDue = o.safeDouble("balanceDue"),
+                    notes = o.optString("notes"),
+                    paymentMode = o.optString("paymentMode", PaymentMode.CASH.name),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        val returnsArr = root.optJSONArray("purchaseReturns")
+        val purchaseReturns = if (returnsArr != null) {
+            (0 until returnsArr.length()).mapNotNull { i ->
+                val o = returnsArr.optJSONObject(i) ?: return@mapNotNull null
+                PurchaseReturn(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    returnNumber = o.optString("returnNumber"),
+                    linkedPurchaseId = o.optString("linkedPurchaseId"),
+                    linkedInvoiceNumber = o.optString("linkedInvoiceNumber"),
+                    supplierName = o.optString("supplierName"),
+                    supplierPhone = o.optString("supplierPhone"),
+                    reason = o.optString("reason", PurchaseReturnReason.DAMAGED.name),
+                    settlementStatus = o.optString("settlementStatus", ReturnSettlementStatus.PENDING_CREDIT.name),
+                    items = decodePurchaseItems(o.optJSONArray("items")),
+                    subtotal = o.safeDouble("subtotal"),
+                    taxPercent = o.safeDouble("taxPercent"),
+                    taxAmount = o.safeDouble("taxAmount"),
+                    total = o.safeDouble("total"),
+                    notes = o.optString("notes"),
+                    paymentMode = o.optString("paymentMode", PaymentMode.CASH.name),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        val shortcutsArr = root.optJSONArray("voiceShortcuts")
+        val voiceShortcuts = if (shortcutsArr != null) {
+            (0 until shortcutsArr.length()).mapNotNull { i ->
+                val o = shortcutsArr.optJSONObject(i) ?: return@mapNotNull null
+                VoiceShortcut(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    label = o.optString("label"),
+                    promptText = o.optString("promptText"),
+                    defaultStatus = o.optString("defaultStatus", BillStatus.PENDING.name),
+                    languageTag = o.optString("languageTag"),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        val ordersArr = root.optJSONArray("purchaseOrders")
+        val purchaseOrders = if (ordersArr != null) {
+            (0 until ordersArr.length()).mapNotNull { i ->
+                val o = ordersArr.optJSONObject(i) ?: return@mapNotNull null
+                PurchaseOrder(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    poNumber = o.optString("poNumber"),
+                    supplierName = o.optString("supplierName"),
+                    supplierPhone = o.optString("supplierPhone"),
+                    status = o.optString("status", PurchaseOrderStatus.DRAFT.name),
+                    items = decodePurchaseItems(o.optJSONArray("items")),
+                    subtotal = o.safeDouble("subtotal"),
+                    taxPercent = o.safeDouble("taxPercent"),
+                    taxAmount = o.safeDouble("taxAmount"),
+                    total = o.safeDouble("total"),
+                    linkedPurchaseId = o.optString("linkedPurchaseId"),
+                    notes = o.optString("notes"),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        val cashArr = root.optJSONArray("cashEntries")
+        val cashEntries = if (cashArr != null) {
+            (0 until cashArr.length()).mapNotNull { i ->
+                val o = cashArr.optJSONObject(i) ?: return@mapNotNull null
+                CashEntry(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    direction = o.optString("direction", CashDirection.OUT.name),
+                    category = o.optString("category", CashCategory.EXPENSE.name),
+                    title = o.optString("title"),
+                    amount = o.safeDouble("amount"),
+                    paymentMode = o.optString("paymentMode", PaymentMode.CASH.name),
+                    entryDateKey = o.optString("entryDateKey"),
+                    notes = o.optString("notes"),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        val demandsArr = root.optJSONArray("itemDemands")
+        val itemDemands = if (demandsArr != null) {
+            (0 until demandsArr.length()).mapNotNull { i ->
+                val o = demandsArr.optJSONObject(i) ?: return@mapNotNull null
+                ItemDemandRequest(
+                    id = o.optString("id"),
+                    userId = o.optString("userId", LOCAL_USER_ID),
+                    itemId = o.optString("itemId"),
+                    itemName = o.optString("itemName"),
+                    requestedQty = o.optLong("requestedQty", 1L),
+                    customerName = o.optString("customerName"),
+                    customerPhone = o.optString("customerPhone"),
+                    priority = o.optString("priority", DemandPriority.NORMAL.name),
+                    status = o.optString("status", DemandStatus.WAITING.name),
+                    notes = o.optString("notes"),
+                    createdAt = o.optTs("createdAt"),
+                    updatedAt = o.optTs("updatedAt")
+                )
+            }
+        } else emptyList()
+
+        return LocalDatabaseState(
+            inventory = inventory,
+            bills = bills,
+            settings = settings,
+            khataAccounts = khataAccounts,
+            khataEntries = khataEntries,
+            purchases = purchases,
+            purchaseReturns = purchaseReturns,
+            voiceShortcuts = voiceShortcuts,
+            purchaseOrders = purchaseOrders,
+            cashEntries = cashEntries,
+            itemDemands = itemDemands
+        )
+    }
 }
 
 data class NewPurchaseOrderInput(
