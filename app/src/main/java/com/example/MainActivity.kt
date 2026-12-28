@@ -52,7 +52,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -74,8 +73,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.ai.AiAssistantViewModel
+import com.example.ai.configureAppCheck
 import com.example.data.LedgerRepository
 import com.example.data.UiState
+import com.example.data.local.LedgerDatabase
 import com.example.ui.AppDestination
 import com.example.ui.LedgerViewModel
 import com.example.ui.PendingBillDraft
@@ -103,6 +104,8 @@ import com.example.voice.VoiceScreenContext
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Configure App Check with launch intent before setContent, ViewModels, or Firebase ops
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
             LedgerlyTheme {
@@ -114,13 +117,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AppContent() {
-    key(LedgerRepository.LOCAL_USER_ID) {
-        LedgerlyMainShell(
-            currentUserId = LedgerRepository.LOCAL_USER_ID,
-            userDisplayName = "Local Store",
-            userEmail = "Offline mode • Saved on this device"
-        )
-    }
+    LedgerlyMainShell(currentUserId = "local_merchant")
 }
 
 private data class NavItem(
@@ -165,9 +162,7 @@ private val ledgerlyNavItems = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LedgerlyMainShell(
-    currentUserId: String,
-    userDisplayName: String?,
-    userEmail: String?
+    currentUserId: String
 ) {
     val context = LocalContext.current
 
@@ -178,7 +173,8 @@ private fun LedgerlyMainShell(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                LedgerViewModel(LedgerRepository.getInstance(app), currentUserId)
+                val database = LedgerDatabase.getInstance(app)
+                LedgerViewModel(LedgerRepository(database), currentUserId)
             }
         }
     )
@@ -1169,8 +1165,6 @@ private fun LedgerlyMainShell(
     if (showSettingsSheet) {
         SettingsBottomSheet(
             settings = settings,
-            userDisplayName = userDisplayName,
-            userEmail = userEmail,
             isBusy = isBusy,
             onDismiss = { showSettingsSheet = false },
             onOpenPrinterSetup = {
@@ -1181,8 +1175,7 @@ private fun LedgerlyMainShell(
                 viewModel.saveSettings(name, currency, tax, prefix, upiId) {
                     showSettingsSheet = false
                 }
-            },
-            onSignOut = null
+            }
         )
     }
 

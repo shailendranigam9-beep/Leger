@@ -20,19 +20,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Print
-import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -60,13 +57,10 @@ import com.example.util.formatPlainDecimal
 @Composable
 fun SettingsBottomSheet(
     settings: BusinessSettings,
-    userDisplayName: String?,
-    userEmail: String?,
     isBusy: Boolean,
     onDismiss: () -> Unit,
     onOpenPrinterSetup: () -> Unit,
-    onSave: (businessName: String, currency: String, taxRate: Double, prefix: String, upiId: String) -> Unit,
-    onSignOut: (() -> Unit)? = null
+    onSave: (businessName: String, currency: String, taxRate: Double, prefix: String, upiId: String) -> Unit
 ) {
     val context = LocalContext.current
     val printerPrefs = remember(context) { ThermalPrinterPrefs.load(context) }
@@ -101,12 +95,14 @@ fun SettingsBottomSheet(
                 style = MaterialTheme.typography.headlineMedium
             )
 
-            // Signed-in account card
+            // Local device storage status card
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_local_storage_card")
             ) {
                 Row(
                     modifier = Modifier.padding(14.dp),
@@ -119,7 +115,7 @@ fun SettingsBottomSheet(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Rounded.Storefront,
+                                imageVector = Icons.Rounded.PhoneAndroid,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -128,17 +124,15 @@ fun SettingsBottomSheet(
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = userDisplayName?.takeIf { it.isNotBlank() } ?: "Store Owner",
+                            text = stringResource(R.string.local_mode_title),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
-                        if (!userEmail.isNullOrBlank()) {
-                            Text(
-                                text = userEmail,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = stringResource(R.string.local_mode_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -322,31 +316,6 @@ fun SettingsBottomSheet(
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                }
-            }
-
-            if (onSignOut != null) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                OutlinedButton(
-                    onClick = onSignOut,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = MaterialTheme.colorScheme.error
-                    ),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("sign_out_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Logout,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(stringResource(R.string.sign_out))
                 }
             }
         }

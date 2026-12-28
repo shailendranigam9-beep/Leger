@@ -1262,7 +1262,7 @@ class LedgerViewModel(
             )
             _isBusy.value = false
             result.onSuccess {
-                emitMessage("Receipt settings saved & synced")
+                emitMessage("Receipt settings saved locally")
                 onSuccess()
             }.onFailure { err ->
                 emitMessage(err.message ?: "Could not save receipt settings.")

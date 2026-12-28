@@ -1,9 +1,8 @@
 <resources>
     <string name="app_name">Ledgerly</string>
     <string name="tagline">Billing, stock &amp; quick register in one place</string>
-    <string name="sign_in_with_google">Continue with Google</string>
-    <string name="sign_in_subtitle">Sign in to keep your inventory, invoices, and business settings safely synced across devices.</string>
-    <string name="sign_out">Sign out</string>
+    <string name="local_mode_title">Local Mode</string>
+    <string name="local_mode_subtitle">Data stored safely on this device (no login)</string>
     <string name="nav_overview">Overview</string>
     <string name="nav_inventory">Inventory</string>
     <string name="nav_billing">Billing</string>
@@ -253,7 +252,7 @@
     <string name="printer_setup_defaults_section">Paper &amp; Printer Defaults</string>
     <string name="printer_setup_defaults_note">Saved on this device only</string>
     <string name="printer_setup_receipt_section">Receipt Details &amp; Notes</string>
-    <string name="printer_setup_receipt_sync_note">Synced across your devices</string>
+    <string name="printer_setup_receipt_sync_note">Saved locally on this device</string>
     <string name="printer_setup_phone_label">Store phone</string>
     <string name="printer_setup_address_label">Store address</string>
     <string name="printer_setup_gstin_label">GSTIN / Tax ID</string>
